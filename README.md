@@ -44,8 +44,8 @@ Init, Std, Mathlib.
 
 ## Build and run
 
-Requires Zig 0.16.0 (the version in the Arena's Nix dev shell,
-nixpkgs `nixos-26.05`).
+Requires Zig 0.17.1. With Nix, `nix develop` provides the toolchain
+(nixpkgs `nixos-26.11`), and `nix build` builds the checker.
 
 ```sh
 zig build -Doptimize=ReleaseFast
@@ -64,12 +64,9 @@ python3 tests/run_arena.py /tmp/arena-tests
 
 ## Submitting to the Arena
 
-`arena/detarame.yaml` is the checker definition template. Zig is not
-yet in the Arena's language list, so the submission PR also needs:
+Not yet. Zig is not in the Arena's language list, so a submission PR
+would also need:
 
 - `"zig"` added to the `language` enum in `schemas/checker.json`
 - `"zig": ("Zig", "zig.svg")` added to `LANGUAGES` in `lka.py`
 - a Zig logo at `templates/static/lang/zig.svg`
-
-The Arena dev shell already provides `zig`, so the build command needs
-no extra toolchain setup.
