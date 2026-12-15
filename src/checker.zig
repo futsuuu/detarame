@@ -1,19 +1,14 @@
-//! Type checker core (milestone 2).
+//! Type checker for a fragment of Lean declarations.
 //!
 //! Supported: axiom / def / thm / opaque declarations over
-//! sort / const / app / lam / forall / let / bvar, with universe levels
-//! (succ / max / imax / param), beta / delta / zeta reduction, eta and
-//! proof irrelevance in definitional equality.
+//! sort / const / app / lam / forall / let / bvar, with universe
+//! levels (succ / max / imax / param), beta / delta / zeta
+//! reduction, eta and proof irrelevance in definitional equality.
 //!
-//! Not yet supported (declined, never accepted): inductive and quotient
-//! declarations, projections, Nat/String literals, mutual groups.
-//! Unsafe / partial declarations are recorded but not checked, and safe
-//! declarations may not reference them.
-//!
-//! The checker works directly on the export's expression graph by
-//! structural recursion. A fuel budget and a recursion-depth limit turn
-//! non-terminating or adversarial inputs into declines instead of hangs
-//! or stack overflows.
+//! Inductive and quotient declarations, projections, Nat/String
+//! literals and mutual groups are declined (error.Unsupported),
+//! never accepted. Unsafe / partial declarations are recorded but
+//! not checked, and safe declarations may not reference them.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -32,6 +27,8 @@ const DeclInfo = struct {
     is_unsafe: bool,
 };
 
+// Fuel and depth limits turn non-terminating or adversarial inputs
+// into declines instead of hangs or stack overflows.
 const max_depth = 8192;
 const fuel_limit: u64 = 50_000_000;
 
@@ -39,8 +36,8 @@ pub const Checker = struct {
     alloc: Allocator,
     env: *const Env,
 
-    /// Checked declarations by name. Names are interned, so the pointer
-    /// is the identity.
+    // Checked declarations by name; interned names make the pointer
+    // the identity.
     decls: std.AutoHashMap(*const Name, DeclInfo),
 
     ctx: std.ArrayList(*const Expr) = .empty, // binder types, innermost last
@@ -71,8 +68,6 @@ pub const Checker = struct {
         self.depth -= 1;
     }
 
-    // -- node construction ---------------------------------------------------
-
     fn mkLevel(self: *Checker, level: Level) Error!*const Level {
         const node = try self.alloc.create(Level);
         node.* = level;
@@ -84,14 +79,6 @@ pub const Checker = struct {
         node.* = expr;
         return node;
     }
-
-    // -- level equality -------------------------------------------------------
-    //
-    // A level denotes a function from parameter assignments to naturals.
-    // Decide equality by case split on which parameters are zero (the
-    // only thing `imax` branches on): under a fixed zero set, every
-    // level flattens to a max of atoms `param + offset` and constants,
-    // and such max-affine functions compare atom by atom.
 
     const Atom = struct { param: ?*const Name, offset: u32 };
 
@@ -205,6 +192,12 @@ pub const Checker = struct {
         return true;
     }
 
+    // A level denotes a function from parameter assignments to
+    // naturals. Decide equality by case split on which parameters are
+    // zero (the only thing `imax` branches on): under a fixed zero
+    // set, every level flattens to a max of atoms `param + offset`
+    // and constants, and such max-affine functions compare atom by
+    // atom (atomsLeq).
     fn levelDefEq(self: *Checker, x: *const Level, y: *const Level) Error!bool {
         if (x == y) return true;
         try self.burn();
@@ -260,7 +253,6 @@ pub const Checker = struct {
         };
     }
 
-    /// Instantiate a declaration's type/value with universe arguments.
     fn substLevelsInExpr(
         self: *Checker,
         expr: *const Expr,
@@ -320,8 +312,6 @@ pub const Checker = struct {
         };
     }
 
-    // -- shifting and substitution ---------------------------------------------
-
     fn shift(
         self: *Checker,
         expr: *const Expr,
@@ -372,8 +362,9 @@ pub const Checker = struct {
         };
     }
 
-    /// Replace bvar `index` by `repl` (shifted appropriately), decrement
-    /// higher bvars. `repl` is given in the context outside the binder.
+    // Replace bvar `index` by `repl` (shifted appropriately),
+    // decrement higher bvars. `repl` is given in the context outside
+    // the binder.
     fn subst(
         self: *Checker,
         expr: *const Expr,
@@ -425,8 +416,6 @@ pub const Checker = struct {
         };
     }
 
-    // -- weak head normalization ------------------------------------------------
-
     fn whnf(self: *Checker, expr: *const Expr) Error!*const Expr {
         try self.enter();
         defer self.leave();
@@ -461,8 +450,6 @@ pub const Checker = struct {
         };
     }
 
-    // -- definitional equality ----------------------------------------------------
-
     fn defEq(self: *Checker, x: *const Expr, y: *const Expr) Error!bool {
         if (x == y) return true;
         try self.enter();
@@ -473,7 +460,6 @@ pub const Checker = struct {
         if (wx == wy) return true;
         if (try self.defEqWhnf(wx, wy)) return true;
 
-        // Eta for functions.
         if (wx.* == .lam and wy.* != .lam) {
             if (try self.defEqEta(wx.lam, wy)) return true;
         }
@@ -481,7 +467,6 @@ pub const Checker = struct {
             if (try self.defEqEta(wy.lam, wx)) return true;
         }
 
-        // Proof irrelevance.
         return self.defEqProofIrrel(x, y);
     }
 
@@ -561,8 +546,6 @@ pub const Checker = struct {
         return self.defEq(x.body, y.body);
     }
 
-    // -- type inference -----------------------------------------------------------
-
     fn nameIs(name: *const Name, parts: []const []const u8) bool {
         var cur = name;
         var i = parts.len;
@@ -588,8 +571,7 @@ pub const Checker = struct {
                 .sort = try self.mkLevel(.{ .succ = level }),
             }),
             .@"const" => |c| blk: {
-                // native_decide support is declined, as in the Arena's
-                // own example of a legitimate decline.
+                // native_decide support is declined.
                 if (nameIs(c.name, &.{ "Lean", "trustCompiler" }) or
                     nameIs(c.name, &.{ "Lean", "ofReduceBool" }))
                     return error.Unsupported;
@@ -659,12 +641,10 @@ pub const Checker = struct {
         if (!try self.defEq(actual, expected)) return error.Invalid;
     }
 
-    // -- declaration checking -------------------------------------------------------
-
-    /// Decline expressions outside the supported fragment, wherever they
-    /// occur in a declaration's type or (checked) value, even under
-    /// binders inference might never reach. The visited set keeps shared
-    /// subexpressions from being walked repeatedly.
+    // Decline expressions outside the supported fragment wherever
+    // they occur, even under binders inference might never reach.
+    // The visited set keeps shared subexpressions from being walked
+    // repeatedly.
     fn checkSupported(
         self: *Checker,
         expr: *const Expr,
@@ -750,7 +730,6 @@ pub const Checker = struct {
     }
 
     fn checkDecl(self: *Checker, decl: export_mod.Decl) Error!void {
-        // Normalize the variants this milestone checks into one shape.
         const info: DeclInfo = switch (decl) {
             .axiom => |d| .{
                 .kind = .axiom,
@@ -798,7 +777,6 @@ pub const Checker = struct {
         self.current_unsafe = info.is_unsafe;
         defer self.current_unsafe = false;
 
-        // The declared type must itself be a type; for theorems, a Prop.
         const type_sort = try self.inferSort(info.type);
         if (info.kind == .thm and
             !try self.levelDefEq(type_sort, &export_mod.zero_level))
@@ -836,8 +814,6 @@ pub fn check(alloc: Allocator, env: *const Env) Error!void {
     var checker = Checker.init(alloc, env);
     try checker.checkEnv();
 }
-
-// -- tests ---------------------------------------------------------------------
 
 const meta_line =
     \\{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.36.0"}}}
