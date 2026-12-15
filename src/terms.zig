@@ -5,12 +5,13 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Name = @import("environment.zig").Name;
-const Level = @import("environment.zig").Level;
-const ExpressionNode = @import("environment.zig").ExpressionNode;
-const anonymous_name = @import("environment.zig").anonymous_name;
-const zero_level = @import("environment.zig").zero_level;
-const Binder = @import("environment.zig").Binder;
+const Environment = @import("environment.zig");
+const Name = Environment.Name;
+const Level = Environment.Level;
+const ExpressionNode = Environment.ExpressionNode;
+const anonymous_name = Environment.anonymous_name;
+const zero_level = Environment.zero_level;
+const Binder = Environment.Binder;
 const Budget = @import("budget.zig");
 const Levels = @import("levels.zig");
 

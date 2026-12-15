@@ -4,9 +4,10 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Name = @import("environment.zig").Name;
-const Level = @import("environment.zig").Level;
-const anonymous_name = @import("environment.zig").anonymous_name;
+const Environment = @import("environment.zig");
+const Name = Environment.Name;
+const Level = Environment.Level;
+const anonymous_name = Environment.anonymous_name;
 const Budget = @import("budget.zig");
 
 pub const Error = error{

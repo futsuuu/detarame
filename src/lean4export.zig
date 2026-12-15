@@ -2,17 +2,17 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Name = @import("environment.zig").Name;
-const Level = @import("environment.zig").Level;
-const BinderInfo = @import("environment.zig").BinderInfo;
-const Binder = @import("environment.zig").Binder;
-const ExpressionNode = @import("environment.zig").ExpressionNode;
-const ReducibilityHints = @import("environment.zig").ReducibilityHints;
-const QuotientKind = @import("environment.zig").QuotientKind;
-const Declaration = @import("environment.zig").Declaration;
-const DeclarationKind = @import("environment.zig").DeclarationKind;
-const Environment = @import("environment.zig").Environment;
-const zero_level = @import("environment.zig").zero_level;
+const Environment = @import("environment.zig");
+const Name = Environment.Name;
+const Level = Environment.Level;
+const BinderInfo = Environment.BinderInfo;
+const Binder = Environment.Binder;
+const ExpressionNode = Environment.ExpressionNode;
+const ReducibilityHints = Environment.ReducibilityHints;
+const QuotientKind = Environment.QuotientKind;
+const Declaration = Environment.Declaration;
+const DeclarationKind = Environment.DeclarationKind;
+const zero_level = Environment.zero_level;
 
 /// Errors while parsing an export. This is the parse contract:
 /// main maps Invalid to reject and the rest to decline. Builder

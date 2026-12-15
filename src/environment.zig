@@ -1,9 +1,32 @@
-//! The environment a parsed export produces, and the names,
-//! universe levels, expressions and declarations it holds.
+//! The environment a parsed export produces: every defined name,
+//! universe level, expression and declaration, in definition order.
+//!
+//! Borrows from the input buffer it was parsed from and must not
+//! outlive it.
 
 const std = @import("std");
 
-/// Parsed names are interned, so within one `Environment` name
+const Self = @This();
+
+/// Every defined name in definition order; `names[0]` is anonymous.
+names: []const *const Name,
+/// Every defined level in definition order; `levels[0]` is zero.
+levels: []const *const Level,
+/// Every defined expression in definition order.
+expressions: []const *const ExpressionNode,
+declarations: []const Declaration,
+format_version: []const u8,
+lean_version: []const u8,
+
+pub fn declarationCount(self: *const Self, kind: DeclarationKind) usize {
+    var count: usize = 0;
+    for (self.declarations) |declaration| {
+        if (std.meta.activeTag(declaration) == kind) count += 1;
+    }
+    return count;
+}
+
+/// Parsed names are interned, so within one environment name
 /// identity is pointer equality.
 pub const Name = union(enum) {
     anonymous,
@@ -115,7 +138,7 @@ pub const ReducibilityHints = union(enum) {
 /// wholesale for now.
 pub const QuotientKind = enum { type, constructor, lift, induction };
 
-/// Names are unique within an `Environment`, including against
+/// Names are unique within an environment, including against
 /// renamed duplicates.
 pub const Declaration = union(enum) {
     axiom: struct {
@@ -174,25 +197,3 @@ pub const Declaration = union(enum) {
 };
 
 pub const DeclarationKind = std.meta.Tag(Declaration);
-
-/// Borrows from the input buffer it was parsed from and must not
-/// outlive it.
-pub const Environment = struct {
-    /// Every defined name in definition order; `names[0]` is anonymous.
-    names: []const *const Name,
-    /// Every defined level in definition order; `levels[0]` is zero.
-    levels: []const *const Level,
-    /// Every defined expression in definition order.
-    expressions: []const *const ExpressionNode,
-    declarations: []const Declaration,
-    format_version: []const u8,
-    lean_version: []const u8,
-
-    pub fn declarationCount(self: *const Environment, kind: DeclarationKind) usize {
-        var count: usize = 0;
-        for (self.declarations) |declaration| {
-            if (std.meta.activeTag(declaration) == kind) count += 1;
-        }
-        return count;
-    }
-};
