@@ -3,11 +3,17 @@
 //! Budget; no environment is consulted.
 
 const std = @import("std");
+
 const Allocator = std.mem.Allocator;
+
 const Environment = @import("environment.zig");
+
 const Name = Environment.Name;
+
 const Level = Environment.Level;
+
 const anonymous_name = Environment.anonymous_name;
+
 const Budget = @import("budget.zig");
 
 pub const Error = error{
@@ -27,111 +33,6 @@ pub fn create(self: *Levels, level: Level) Allocator.Error!*const Level {
     const node = try self.alloc.create(Level);
     node.* = level;
     return node;
-}
-
-const Atom = struct { parameter: ?*const Name, offset: u32 };
-
-pub fn collectParameters(
-    self: *Levels,
-    level: *const Level,
-    out: *std.ArrayList(*const Name),
-) error{ OutOfBudget, OutOfMemory }!void {
-    try self.budget.enter();
-    defer self.budget.leave();
-    switch (level.*) {
-        .zero => {},
-        .successor => |inner| try self.collectParameters(inner, out),
-        .max, .imax => |both| {
-            try self.collectParameters(both.lhs, out);
-            try self.collectParameters(both.rhs, out);
-        },
-        .parameter => |name| {
-            for (out.items) |parameter| {
-                if (parameter == name) return;
-            }
-            try out.append(self.alloc, name);
-        },
-    }
-}
-
-fn isZero(
-    self: *Levels,
-    level: *const Level,
-    zero_set: []const *const Name,
-) error{OutOfBudget}!bool {
-    try self.budget.enter();
-    defer self.budget.leave();
-    return switch (level.*) {
-        .zero => true,
-        .successor => false,
-        .parameter => |name| containsName(zero_set, name),
-        .max => |both| try self.isZero(both.lhs, zero_set) and
-            try self.isZero(both.rhs, zero_set),
-        .imax => |both| try self.isZero(both.rhs, zero_set),
-    };
-}
-
-fn flatten(
-    self: *Levels,
-    level: *const Level,
-    zero_set: []const *const Name,
-    offset: u32,
-    out: *std.ArrayList(Atom),
-) error{ OutOfBudget, OutOfMemory }!void {
-    try self.budget.enter();
-    defer self.budget.leave();
-    switch (level.*) {
-        .zero => try out.append(self.alloc, .{ .parameter = null, .offset = offset }),
-        .successor => |inner| try self.flatten(inner, zero_set, offset + 1, out),
-        .parameter => |name| try out.append(self.alloc, .{
-            .parameter = name,
-            .offset = offset,
-        }),
-        .max => |both| {
-            try self.flatten(both.lhs, zero_set, offset, out);
-            try self.flatten(both.rhs, zero_set, offset, out);
-        },
-        .imax => |both| {
-            if (try self.isZero(both.rhs, zero_set)) {
-                try out.append(self.alloc, .{ .parameter = null, .offset = offset });
-            } else {
-                try self.flatten(both.lhs, zero_set, offset, out);
-                try self.flatten(both.rhs, zero_set, offset, out);
-            }
-        },
-    }
-}
-
-fn atomsLessOrEqual(
-    left: []const Atom,
-    right: []const Atom,
-    zero_set: []const *const Name,
-) bool {
-    // Minimum possible value of right (max of its atoms' minima).
-    var right_minimum: u32 = 0;
-    for (right) |atom| {
-        const minimum = if (atom.parameter) |parameter|
-            atom.offset + @intFromBool(!containsName(zero_set, parameter))
-        else
-            atom.offset;
-        right_minimum = @max(right_minimum, minimum);
-    }
-    for (left) |atom| {
-        if (atom.parameter) |parameter| {
-            if (!containsName(zero_set, parameter)) {
-                // Unbounded in parameter: needs a dominating parameter-atom in right.
-                var dominated = false;
-                for (right) |other| {
-                    if (other.parameter == parameter and other.offset >= atom.offset)
-                        dominated = true;
-                }
-                if (!dominated) return false;
-                continue;
-            }
-        }
-        if (atom.offset > right_minimum) return false;
-    }
-    return true;
 }
 
 // A level denotes a function from parameter assignments to
@@ -274,6 +175,118 @@ test "imax 1 u is not max 1 u" {
     try std.testing.expect(!try levels.definitionallyEqual(&imax_one_u, &max_one_u));
 }
 
+pub fn collectParameters(
+    self: *Levels,
+    level: *const Level,
+    out: *std.ArrayList(*const Name),
+) error{ OutOfBudget, OutOfMemory }!void {
+    try self.budget.enter();
+    defer self.budget.leave();
+    switch (level.*) {
+        .zero => {},
+        .successor => |inner| try self.collectParameters(inner, out),
+        .max, .imax => |both| {
+            try self.collectParameters(both.lhs, out);
+            try self.collectParameters(both.rhs, out);
+        },
+        .parameter => |name| {
+            for (out.items) |parameter| {
+                if (parameter == name) return;
+            }
+            try out.append(self.alloc, name);
+        },
+    }
+}
+
+const Atom = struct { parameter: ?*const Name, offset: u32 };
+
+fn flatten(
+    self: *Levels,
+    level: *const Level,
+    zero_set: []const *const Name,
+    offset: u32,
+    out: *std.ArrayList(Atom),
+) error{ OutOfBudget, OutOfMemory }!void {
+    try self.budget.enter();
+    defer self.budget.leave();
+    switch (level.*) {
+        .zero => try out.append(self.alloc, .{ .parameter = null, .offset = offset }),
+        .successor => |inner| try self.flatten(inner, zero_set, offset + 1, out),
+        .parameter => |name| try out.append(self.alloc, .{
+            .parameter = name,
+            .offset = offset,
+        }),
+        .max => |both| {
+            try self.flatten(both.lhs, zero_set, offset, out);
+            try self.flatten(both.rhs, zero_set, offset, out);
+        },
+        .imax => |both| {
+            if (try self.isZero(both.rhs, zero_set)) {
+                try out.append(self.alloc, .{ .parameter = null, .offset = offset });
+            } else {
+                try self.flatten(both.lhs, zero_set, offset, out);
+                try self.flatten(both.rhs, zero_set, offset, out);
+            }
+        },
+    }
+}
+
+fn atomsLessOrEqual(
+    left: []const Atom,
+    right: []const Atom,
+    zero_set: []const *const Name,
+) bool {
+    // Minimum possible value of right (max of its atoms' minima).
+    var right_minimum: u32 = 0;
+    for (right) |atom| {
+        const minimum = if (atom.parameter) |parameter|
+            atom.offset + @intFromBool(!containsName(zero_set, parameter))
+        else
+            atom.offset;
+        right_minimum = @max(right_minimum, minimum);
+    }
+    for (left) |atom| {
+        if (atom.parameter) |parameter| {
+            if (!containsName(zero_set, parameter)) {
+                // Unbounded in parameter: needs a dominating parameter-atom in right.
+                var dominated = false;
+                for (right) |other| {
+                    if (other.parameter == parameter and other.offset >= atom.offset)
+                        dominated = true;
+                }
+                if (!dominated) return false;
+                continue;
+            }
+        }
+        if (atom.offset > right_minimum) return false;
+    }
+    return true;
+}
+
+fn isZero(
+    self: *Levels,
+    level: *const Level,
+    zero_set: []const *const Name,
+) error{OutOfBudget}!bool {
+    try self.budget.enter();
+    defer self.budget.leave();
+    return switch (level.*) {
+        .zero => true,
+        .successor => false,
+        .parameter => |name| containsName(zero_set, name),
+        .max => |both| try self.isZero(both.lhs, zero_set) and
+            try self.isZero(both.rhs, zero_set),
+        .imax => |both| try self.isZero(both.rhs, zero_set),
+    };
+}
+
+pub fn containsName(names: []const *const Name, name: *const Name) bool {
+    for (names) |n| {
+        if (n == name) return true;
+    }
+    return false;
+}
+
 pub fn substitute(
     self: *Levels,
     level: *const Level,
@@ -320,11 +333,4 @@ test substitute {
     const substituted = try levels.substitute(&max_u_v, &.{&u_name}, &.{&one});
     const expected: Level = .{ .max = .{ .lhs = &one, .rhs = &v } };
     try std.testing.expect(try levels.definitionallyEqual(substituted, &expected));
-}
-
-pub fn containsName(names: []const *const Name, name: *const Name) bool {
-    for (names) |n| {
-        if (n == name) return true;
-    }
-    return false;
 }
