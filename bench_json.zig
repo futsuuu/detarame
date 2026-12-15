@@ -8,11 +8,13 @@ const NameStringSchema = struct { pre: u32, str: []const u8 };
 const NameNumberSchema = struct { pre: u32, i: u32 };
 const ConstantSchema = struct { name: u32, us: []const u32 };
 const ApplicationSchema = struct { @"fn": u32, arg: u32 };
+// Tag names are dictated by the export format.
+const BinderInfoSchema = enum { default, implicit, strictImplicit, instImplicit };
 const BinderSchema = struct {
     name: u32,
     type: u32,
     body: u32,
-    binderInfo: enum { default, implicit, strictImplicit, instImplicit },
+    binderInfo: BinderInfoSchema,
 };
 const LetSchema = struct { name: u32, type: u32, value: u32, body: u32, nondep: bool };
 const ProjectionSchema = struct { typeName: u32, index: u32, @"struct": u32 };
@@ -36,11 +38,13 @@ const OpaqueSchema = struct {
     isUnsafe: bool,
     all: []const u32,
 };
+// Tag names are dictated by the export format.
+const QuotientKindSchema = enum { type, ctor, lift, ind };
 const QuotientSchema = struct {
     name: u32,
     levelParams: []const u32,
     type: u32,
-    kind: enum { type, ctor, lift, ind },
+    kind: QuotientKindSchema,
 };
 const InductiveTypeSchema = struct {
     name: u32,

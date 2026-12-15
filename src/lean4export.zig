@@ -36,7 +36,7 @@ pub const Level = union(enum) {
 pub const zero_level: Level = .zero;
 
 /// How a binder's argument is passed. Ignored by definitional equality.
-pub const BinderInfo = enum { default, implicit, strictImplicit, instImplicit };
+pub const BinderInfo = enum { default, implicit, strict_implicit, instance_implicit };
 
 /// The binder shared by `lambda` and `forall`. `body` is in the
 /// scope of the bound variable; `name` carries no identity.
@@ -88,7 +88,7 @@ pub const ReducibilityHints = union(enum) {
 
 /// Which quotient declaration this is. Quotients are declined
 /// wholesale for now.
-pub const QuotientKind = enum { type, ctor, lift, ind };
+pub const QuotientKind = enum { type, constructor, lift, induction };
 
 /// Names are unique within an `Environment`, including against
 /// renamed duplicates.
@@ -174,6 +174,42 @@ pub const Environment = struct {
 
 const SafetySchema = enum { unsafe, safe, partial };
 
+// Tag names are dictated by the export format; convert to the
+// internal type when building nodes.
+const BinderInfoSchema = enum {
+    default,
+    implicit,
+    strictImplicit,
+    instImplicit,
+
+    fn toBinderInfo(self: BinderInfoSchema) BinderInfo {
+        return switch (self) {
+            .default => .default,
+            .implicit => .implicit,
+            .strictImplicit => .strict_implicit,
+            .instImplicit => .instance_implicit,
+        };
+    }
+};
+
+// Tag names are dictated by the export format; convert to the
+// internal type when building nodes.
+const QuotientKindSchema = enum {
+    type,
+    ctor,
+    lift,
+    ind,
+
+    fn toQuotientKind(self: QuotientKindSchema) QuotientKind {
+        return switch (self) {
+            .type => .type,
+            .ctor => .constructor,
+            .lift => .lift,
+            .ind => .induction,
+        };
+    }
+};
+
 const NameStringSchema = struct { pre: u32, str: []const u8 };
 const NameNumberSchema = struct { pre: u32, i: u32 };
 const ConstantSchema = struct { name: u32, us: []const u32 };
@@ -182,7 +218,7 @@ const BinderSchema = struct {
     name: u32,
     type: u32,
     body: u32,
-    binderInfo: BinderInfo,
+    binderInfo: BinderInfoSchema,
 };
 const LetSchema = struct {
     name: u32,
@@ -227,7 +263,7 @@ const QuotientSchema = struct {
     name: u32,
     levelParams: []const u32,
     type: u32,
-    kind: QuotientKind,
+    kind: QuotientKindSchema,
 };
 const InductiveTypeSchema = struct {
     name: u32,
@@ -574,7 +610,7 @@ const Builder = struct {
             .name = try self.nameReference(v.name),
             .type = try self.expressionReference(v.type),
             .body = try self.expressionReference(v.body),
-            .binder_info = v.binderInfo,
+            .binder_info = v.binderInfo.toBinderInfo(),
         };
     }
 
@@ -673,7 +709,7 @@ const Builder = struct {
                 .name = head.name,
                 .level_parameters = head.level_parameters,
                 .type = head.type,
-                .kind = v.kind,
+                .kind = v.kind.toQuotientKind(),
             } });
         } else if (line.inductive) |v| {
             try self.addInductive(v);
