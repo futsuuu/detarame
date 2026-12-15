@@ -34,7 +34,6 @@ const DeclarationInfo = struct {
 
 pub const Checker = struct {
     alloc: Allocator,
-    environment: *const Environment,
 
     // Checked declarations by name; interned names make the pointer
     // the identity.
@@ -50,12 +49,11 @@ pub const Checker = struct {
     levels: Levels,
     terms: Terms,
 
-    pub fn init(alloc: Allocator, environment: *const Environment) Error!Checker {
+    pub fn init(alloc: Allocator) Error!Checker {
         const budget = try alloc.create(Budget);
         budget.* = .{};
         return .{
             .alloc = alloc,
-            .environment = environment,
             .declarations = .init(alloc),
             .budget = budget,
             .levels = .{ .alloc = alloc, .budget = budget },
@@ -362,8 +360,8 @@ pub const Checker = struct {
         }
     }
 
-    pub fn checkEnvironment(self: *Checker) Error!void {
-        for (self.environment.declarations) |declaration| {
+    pub fn checkEnvironment(self: *Checker, environment: *const Environment) Error!void {
+        for (environment.declarations) |declaration| {
             try self.checkDeclaration(declaration);
         }
     }
@@ -462,8 +460,8 @@ fn nameIs(name: *const Name, parts: []const []const u8) bool {
 }
 
 pub fn check(alloc: Allocator, environment: *const Environment) Error!void {
-    var checker = try Checker.init(alloc, environment);
-    try checker.checkEnvironment();
+    var checker = try Checker.init(alloc);
+    try checker.checkEnvironment(environment);
 }
 
 const meta_line =
@@ -556,16 +554,7 @@ test "self reference rejects, inductive declines" {
 // name or a short comment.
 
 fn testChecker(alloc: Allocator) !Checker {
-    const environment = try alloc.create(Environment);
-    environment.* = .{
-        .names = &.{},
-        .levels = &.{},
-        .expressions = &.{},
-        .declarations = &.{},
-        .format_version = "",
-        .lean_version = "",
-    };
-    return Checker.init(alloc, environment);
+    return Checker.init(alloc);
 }
 
 test "weakHeadNormalForm: beta and zeta reduce, non-dependent let stays" {
