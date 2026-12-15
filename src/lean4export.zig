@@ -1,197 +1,86 @@
-//! Parse lean4export NDJSON (format 3.1.0) into names, levels,
-//! expressions and declarations.
-//!
-//! `Env` borrows from the input buffer and must not outlive it.
-//! `error.Invalid` means the input is malformed or ill-formed;
-//! `error.Unsupported` means it is well-formed but beyond this checker.
+//! lean4export NDJSON parsing.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-/// Errors reported by `parse`. The caller maps `Invalid` to a reject
-/// and `Unsupported` to a decline; neither is ever an accept.
-pub const Error = error{
-    /// The input is malformed or ill-formed: bad JSON, duplicate or
-    /// dangling indices, colliding declaration names, and the like.
-    Invalid,
-    /// The input is well-formed but beyond this checker: an unknown
-    /// shape, an unsupported format version, or nesting too deep to
-    /// parse safely.
-    Unsupported,
-    /// The allocator passed to `parse` ran out of memory.
-    OutOfMemory,
-};
+/// `error.Invalid` means the input is malformed or ill-formed;
+/// `error.Unsupported` means it is well-formed but beyond this checker.
+pub const Error = error{ Invalid, Unsupported, OutOfMemory };
 
-/// A Lean name. Parsed names are interned, so within one `Env` name
-/// identity is pointer equality: two occurrences of the same name are
-/// the same `*const Name`. Nodes are immutable and live as long as
-/// the allocator passed to `parse`.
 pub const Name = union(enum) {
-    /// The root name, prefix of every top-level name.
     anonymous,
-    /// `pre` extended by one string component. `str` borrows from the
-    /// input buffer or from the parse allocator; either way it lives
-    /// as long as the `Env`.
     str: struct { pre: *const Name, str: []const u8 },
-    /// `pre` extended by one numeric component.
     num: struct { pre: *const Name, i: u64 },
 };
 
-/// A standalone anonymous name for constructing names outside a
-/// parse. It is not pointer-identical to the interned anonymous
-/// name inside an `Env` (`env.names[0]`).
 pub const anonymous_name: Name = .anonymous;
 
-/// The two operands of a `max` or `imax` level.
 pub const LevelPair = struct { lhs: *const Level, rhs: *const Level };
 
-/// A universe level. Levels are not interned: pointer equality only
-/// means the same node, and semantic equality is the checker's
-/// decision procedure, not structural equality. Nodes are immutable
-/// and live as long as the allocator passed to `parse`.
 pub const Level = union(enum) {
-    /// Level 0, the level of `Prop`.
     zero,
-    /// The successor of a level.
     succ: *const Level,
-    /// The maximum of two levels.
     max: LevelPair,
-    /// `imax lhs rhs`: `max lhs rhs` when `rhs` is nonzero, else 0.
     imax: LevelPair,
-    /// A universe parameter, identified by its interned name.
     param: *const Name,
 };
 
-/// The shared zero level. `parse` seeds `env.levels[0]` with a
-/// pointer to this value, so parsed references to level index 0 are
-/// pointer-identical to it.
 pub const zero_level: Level = .zero;
 
-/// How a binder's argument is supplied, as exported. Carried through
-/// checking unchanged; definitional equality ignores it.
-pub const BinderInfo = enum {
-    /// Explicit argument.
-    default,
-    /// Implicit argument, inferred by unification.
-    implicit,
-    /// Strict implicit argument.
-    strictImplicit,
-    /// Instance-implicit argument, found by typeclass resolution.
-    instImplicit,
-};
+pub const BinderInfo = enum { default, implicit, strictImplicit, instImplicit };
 
-/// The shared shape of `lam` and `forall_e`: one binder over `body`.
-/// `body` is in the scope of the binder, so `bvar 0` there refers to
-/// this binder.
 pub const Binder = struct {
-    /// The binder's name. It carries no identity for checking; two
-    /// binders differing only in name are definitionally equal.
     name: *const Name,
-    /// The binder's type, in the scope outside the binder.
     type: *const Expr,
-    /// The body, in the scope of the binder.
     body: *const Expr,
     binder_info: BinderInfo,
 };
 
-/// An expression. Nodes are immutable, shared freely (the graph is a
-/// DAG, not a tree), and live as long as the allocator passed to
-/// `parse`. There is no mdata variant: metadata is transparent to
-/// the kernel, so the parser resolves an mdata index directly to the
-/// inner expression, and callers never see it.
 pub const Expr = union(enum) {
-    /// A de Bruijn index: 0 is the innermost enclosing binder. Wider
-    /// than the export's u32 because shifting a term under binders
-    /// can push an index past the exported range.
+    // Wider than the export's u32: shifting a term under binders can
+    // push an index past the exported range.
     bvar: u64,
-    /// `Sort level`; `sort` of zero is `Prop`.
     sort: *const Level,
-    /// A declaration reference. `levels` instantiates the
-    /// declaration's level parameters in order; its length must
-    /// match the declaration's parameter count, which the checker
-    /// verifies, not the parser.
     @"const": struct {
         name: *const Name,
         levels: []const *const Level,
     },
-    /// Function application.
     app: struct { @"fn": *const Expr, arg: *const Expr },
-    /// Lambda abstraction.
     lam: Binder,
-    /// Dependent function type.
     forall_e: Binder,
-    /// Let binding. `body` is in the scope of the binder; `value`
-    /// and `type` are not.
     let_e: struct {
         name: *const Name,
         type: *const Expr,
         value: *const Expr,
         body: *const Expr,
-        /// The let's value does not occur in the body's type, so
-        /// checking may substitute it away (zeta reduction).
         nondep: bool,
     },
-    /// Projection of field `idx` from a structure value. The checker
-    /// currently declines expressions containing projections.
     proj: struct {
-        /// The structure type's name.
         type_name: *const Name,
-        /// Zero-based field index.
         idx: u32,
-        /// The structure value being projected.
         @"struct": *const Expr,
     },
-    /// A Nat literal as decimal digits, validated by the parser.
-    /// The checker currently declines Nat literals.
     nat_val: []const u8,
-    /// A String literal. The checker currently declines String
-    /// literals.
     str_val: []const u8,
+    // No mdata variant: metadata is transparent to the kernel, so the
+    // parser resolves an mdata index directly to the inner expression.
 };
 
-/// Reducibility hints for a definition, as exported. Carried for
-/// completeness; the checker does not consult them when unfolding.
 pub const Hints = union(enum) {
-    /// Unfold only when nothing else applies.
     @"opaque",
-    /// Unfold eagerly.
     abbrev,
-    /// Unfold at the given height; higher unfolds earlier.
     regular: u32,
 };
 
-/// Which of the four quotient declarations this is. The checker
-/// currently declines quotient declarations wholesale, so this is
-/// only carried through.
-pub const QuotKind = enum {
-    /// `Quot` itself.
-    type,
-    /// `Quot.mk`.
-    ctor,
-    /// `Quot.lift`.
-    lift,
-    /// `Quot.ind`.
-    ind,
-};
+pub const QuotKind = enum { type, ctor, lift, ind };
 
-/// One declaration. Every variant's `name` is interned and unique
-/// within the `Env` (collisions, including renamed duplicates, are
-/// `error.Invalid` at parse time), and `level_params` has no
-/// repeats. `type` and `value` are in the scope of `level_params`
-/// only. The checker declines `quot` and `inductive` declarations
-/// and mutual groups (`all_len > 1`); everything else it checks.
 pub const Decl = union(enum) {
-    /// A declaration without a value. Safe declarations may not
-    /// reference it when `is_unsafe` is set.
     axiom: struct {
         name: *const Name,
         level_params: []const *const Name,
         type: *const Expr,
         is_unsafe: bool,
     },
-    /// A definition. When `is_unsafe` is set (unsafe or partial),
-    /// the value is recorded but not checked and never unfolded,
-    /// and safe declarations may not reference it.
     def: struct {
         name: *const Name,
         level_params: []const *const Name,
@@ -204,30 +93,21 @@ pub const Decl = union(enum) {
         /// Size of the mutual group (`all`); >1 is not yet supported.
         all_len: u32,
     },
-    /// A theorem: like `def`, but `type` must be a `Prop` and the
-    /// value is a proof. Theorems are never unsafe.
     thm: struct {
         name: *const Name,
         level_params: []const *const Name,
         type: *const Expr,
         value: *const Expr,
-        /// Size of the mutual group (`all`); >1 is not yet supported.
         all_len: u32,
     },
-    /// An opaque definition: the value exists but is never unfolded
-    /// during checking.
     @"opaque": struct {
         name: *const Name,
         level_params: []const *const Name,
         type: *const Expr,
         value: *const Expr,
-        /// Safe declarations may not reference it when set.
         is_unsafe: bool,
-        /// Size of the mutual group (`all`); >1 is not yet supported.
         all_len: u32,
     },
-    /// One of the four quotient declarations. Declined by the
-    /// checker; only the head information is kept.
     quot: struct {
         name: *const Name,
         level_params: []const *const Name,
@@ -235,22 +115,14 @@ pub const Decl = union(enum) {
         kind: QuotKind,
     },
     /// Only the first type's name and the group sizes are kept for now;
-    /// the checker declines inductive declarations wholesale. The
-    /// names of all types, constructors and recursors are still
-    /// registered, so later declarations colliding with them are
-    /// `error.Invalid`.
+    /// the checker declines inductive declarations wholesale.
     inductive: struct {
-        /// Name of the first type in the group.
         name: *const Name,
-        /// Number of types in the mutual group.
         num_types: u32,
-        /// Total constructors across the group.
         num_ctors: u32,
-        /// Total recursors across the group.
         num_recs: u32,
     },
 
-    /// The declaration's name, whichever variant it is.
     pub fn name(self: Decl) *const Name {
         return switch (self) {
             inline else => |d| d.name,
@@ -258,15 +130,10 @@ pub const Decl = union(enum) {
     }
 };
 
-/// The tag of a `Decl`, for counting and dispatch without the
-/// payload.
 pub const DeclKind = std.meta.Tag(Decl);
 
-/// A parsed export. Everything reachable from an `Env` lives as
-/// long as the allocator passed to `parse`, and string fields may
-/// borrow from the input buffer, so the `Env` must not outlive
-/// either. There is no deinit; release is the allocator's business
-/// (callers use an arena).
+/// Borrows from the input buffer passed to `parse` and must not
+/// outlive it.
 pub const Env = struct {
     /// Every defined name in definition order; `names[0]` is anonymous.
     names: []const *const Name,
@@ -274,19 +141,10 @@ pub const Env = struct {
     levels: []const *const Level,
     /// Every defined expression in definition order.
     exprs: []const *const Expr,
-    /// Every declaration in definition order. A declaration only
-    /// references names, levels and expressions defined before it,
-    /// so checking in order never needs a later declaration, except
-    /// within a mutual group.
     decls: []const Decl,
-    /// The export format version from the meta header, e.g. "3.1.0".
-    /// `parse` only accepts 3.x.
     format_version: []const u8,
-    /// The Lean version that produced the export, from the meta
-    /// header. Informational only.
     lean_version: []const u8,
 
-    /// How many declarations of the given kind the export contains.
     pub fn declCount(self: *const Env, kind: DeclKind) usize {
         var n: usize = 0;
         for (self.decls) |d| {
@@ -296,8 +154,6 @@ pub const Env = struct {
     }
 };
 
-/// The `safety` field of an exported definition. Anything but
-/// `safe` becomes `is_unsafe` on the parsed `Decl`.
 const Safety = enum { unsafe, safe, partial };
 
 const NameStr = struct { pre: u32, str: []const u8 };
@@ -403,14 +259,12 @@ const Meta = struct {
     lean: struct { githash: []const u8, version: []const u8 },
 };
 
-/// The schema for one export line: an index field (`in`/`il`/`ie`)
-/// plus exactly one payload, or a declaration / meta payload alone.
-/// `hints` and `mdata.data` have no fixed shape, so they stay as
-/// `std.json.Value` and are validated by hand. Field order is
-/// roughly by frequency in real exports, because std.json
-/// dispatches struct fields by linear scan in declaration order.
-/// The payload structs above mirror the export's JSON field names;
-/// their `u32` fields are export indices, resolved by `Builder`.
+// The schema for one export line: an index field (`in`/`il`/`ie`) plus
+// exactly one payload, or a declaration / meta payload alone. `hints`
+// and `mdata.data` have no fixed shape, so they stay as `std.json.Value`
+// and are validated by hand. Field order is roughly by frequency in
+// real exports, because std.json dispatches struct fields by linear
+// scan in declaration order.
 const Line = struct {
     ie: ?u32 = null,
     app: ?App = null,
@@ -880,18 +734,11 @@ fn checkValueDepth(line: []const u8) Error!void {
     }
 }
 
-/// Parse a whole lean4export NDJSON document into an `Env`.
-///
-/// The meta header must come first and declare a 3.x format
-/// version. Indices must be defined before use and may not be
-/// redefined; declaration names must not collide. Violations are
-/// `error.Invalid`; unknown shapes and unsupported format versions
-/// are `error.Unsupported`.
-///
-/// Everything in the returned `Env` is allocated from `alloc`,
-/// which should be an arena: there is no per-node freeing, and on
-/// error the partial graph is simply abandoned to the allocator.
-/// The `Env` borrows from `src` and must not outlive it.
+// Parsing is typed: `Line` is the schema and std.json generates the
+// parser at comptime. Each line is parsed into a scratch arena reset
+// per line, then converted into the node graph.
+/// Parse lean4export NDJSON (format 3.1.0) into names, levels,
+/// expressions and declarations.
 pub fn parse(alloc: Allocator, src: []const u8) Error!Env {
     var b = Builder.init(alloc, src);
     try b.seedPredefined();
