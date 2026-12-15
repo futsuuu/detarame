@@ -512,13 +512,13 @@ const Builder = struct {
             a = try self.nameRef(v.name);
             b = try self.exprRef(v.type);
             c = try self.exprRef(v.body);
-            aux = @intFromEnum(v.binderInfo);
+            aux = @backingInt(v.binderInfo);
         } else if (line.forallE) |v| {
             kind = .forall_e;
             a = try self.nameRef(v.name);
             b = try self.exprRef(v.type);
             c = try self.exprRef(v.body);
-            aux = @intFromEnum(v.binderInfo);
+            aux = @backingInt(v.binderInfo);
         } else if (line.letE) |v| {
             kind = .let_e;
             a = try self.nameRef(v.name);
