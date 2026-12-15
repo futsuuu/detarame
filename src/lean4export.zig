@@ -173,50 +173,50 @@ pub const Env = struct {
     }
 };
 
-const Safety = enum { unsafe, safe, partial };
+const SafetySchema = enum { unsafe, safe, partial };
 
-const NameStr = struct { pre: u32, str: []const u8 };
-const NameNum = struct { pre: u32, i: u32 };
-const Const = struct { name: u32, us: []const u32 };
-const App = struct { @"fn": u32, arg: u32 };
-const BinderLine = struct {
+const NameStringSchema = struct { pre: u32, str: []const u8 };
+const NameNumberSchema = struct { pre: u32, i: u32 };
+const ConstantSchema = struct { name: u32, us: []const u32 };
+const ApplicationSchema = struct { @"fn": u32, arg: u32 };
+const BinderSchema = struct {
     name: u32,
     type: u32,
     body: u32,
     binderInfo: BinderInfo,
 };
-const Let = struct {
+const LetSchema = struct {
     name: u32,
     type: u32,
     value: u32,
     body: u32,
     nondep: bool,
 };
-const Proj = struct { typeName: u32, idx: u32, @"struct": u32 };
-const Mdata = struct { expr: u32, data: std.json.Value };
-const Axiom = struct {
+const ProjectionSchema = struct { typeName: u32, idx: u32, @"struct": u32 };
+const MetadataSchema = struct { expr: u32, data: std.json.Value };
+const AxiomSchema = struct {
     name: u32,
     levelParams: []const u32,
     type: u32,
     isUnsafe: bool,
 };
-const Def = struct {
+const DefinitionSchema = struct {
     name: u32,
     levelParams: []const u32,
     type: u32,
     value: u32,
     hints: std.json.Value,
-    safety: Safety,
+    safety: SafetySchema,
     all: []const u32,
 };
-const Thm = struct {
+const TheoremSchema = struct {
     name: u32,
     levelParams: []const u32,
     type: u32,
     value: u32,
     all: []const u32,
 };
-const Opaque = struct {
+const OpaqueSchema = struct {
     name: u32,
     levelParams: []const u32,
     type: u32,
@@ -224,13 +224,13 @@ const Opaque = struct {
     isUnsafe: bool,
     all: []const u32,
 };
-const Quot = struct {
+const QuotientSchema = struct {
     name: u32,
     levelParams: []const u32,
     type: u32,
     kind: QuotKind,
 };
-const IndType = struct {
+const InductiveTypeSchema = struct {
     name: u32,
     levelParams: []const u32,
     type: u32,
@@ -243,7 +243,7 @@ const IndType = struct {
     isUnsafe: bool,
     isReflexive: bool,
 };
-const Ctor = struct {
+const ConstructorSchema = struct {
     name: u32,
     levelParams: []const u32,
     type: u32,
@@ -253,8 +253,8 @@ const Ctor = struct {
     numFields: u32,
     isUnsafe: bool,
 };
-const Rule = struct { ctor: u32, nfields: u32, rhs: u32 };
-const Rec = struct {
+const RecursorRuleSchema = struct { ctor: u32, nfields: u32, rhs: u32 };
+const RecursorSchema = struct {
     name: u32,
     levelParams: []const u32,
     type: u32,
@@ -263,16 +263,16 @@ const Rec = struct {
     numIndices: u32,
     numMotives: u32,
     numMinors: u32,
-    rules: []const Rule,
+    rules: []const RecursorRuleSchema,
     k: bool,
     isUnsafe: bool,
 };
-const Inductive = struct {
-    types: []const IndType,
-    ctors: []const Ctor,
-    recs: []const Rec,
+const InductiveSchema = struct {
+    types: []const InductiveTypeSchema,
+    ctors: []const ConstructorSchema,
+    recs: []const RecursorSchema,
 };
-const Meta = struct {
+const MetaSchema = struct {
     exporter: struct { name: []const u8, version: []const u8 },
     format: struct { version: []const u8 },
     lean: struct { githash: []const u8, version: []const u8 },
@@ -284,21 +284,21 @@ const Meta = struct {
 // and are validated by hand. Field order is roughly by frequency in
 // real exports, because std.json dispatches struct fields by linear
 // scan in declaration order.
-const Line = struct {
+const LineSchema = struct {
     ie: ?u32 = null,
-    app: ?App = null,
-    lam: ?BinderLine = null,
+    app: ?ApplicationSchema = null,
+    lam: ?BinderSchema = null,
     in: ?u32 = null,
-    forallE: ?BinderLine = null,
-    str: ?NameStr = null,
-    num: ?NameNum = null,
-    @"const": ?Const = null,
+    forallE: ?BinderSchema = null,
+    str: ?NameStringSchema = null,
+    num: ?NameNumberSchema = null,
+    @"const": ?ConstantSchema = null,
     bvar: ?u32 = null,
-    def: ?Def = null,
-    thm: ?Thm = null,
-    letE: ?Let = null,
-    inductive: ?Inductive = null,
-    proj: ?Proj = null,
+    def: ?DefinitionSchema = null,
+    thm: ?TheoremSchema = null,
+    letE: ?LetSchema = null,
+    inductive: ?InductiveSchema = null,
+    proj: ?ProjectionSchema = null,
     il: ?u32 = null,
     sort: ?u32 = null,
     natVal: ?[]const u8 = null,
@@ -307,15 +307,15 @@ const Line = struct {
     max: ?[2]u32 = null,
     strVal: ?[]const u8 = null,
     imax: ?[2]u32 = null,
-    quot: ?Quot = null,
-    axiom: ?Axiom = null,
-    @"opaque": ?Opaque = null,
-    mdata: ?Mdata = null,
-    meta: ?Meta = null,
+    quot: ?QuotientSchema = null,
+    axiom: ?AxiomSchema = null,
+    @"opaque": ?OpaqueSchema = null,
+    mdata: ?MetadataSchema = null,
+    meta: ?MetaSchema = null,
 
-    fn payloadCount(self: *const Line) usize {
+    fn payloadCount(self: *const LineSchema) usize {
         var n: usize = 0;
-        inline for (@typeInfo(Line).@"struct".field_names) |name| {
+        inline for (@typeInfo(LineSchema).@"struct".field_names) |name| {
             if (comptime !std.mem.eql(u8, name, "ie") and
                 !std.mem.eql(u8, name, "in") and
                 !std.mem.eql(u8, name, "il"))
@@ -468,7 +468,7 @@ const Builder = struct {
         if (gop.found_existing) return error.Invalid;
     }
 
-    fn addName(self: *Builder, idx: u32, line: *const Line) Error!void {
+    fn addName(self: *Builder, idx: u32, line: *const LineSchema) Error!void {
         if (self.name_index.contains(idx)) return error.Invalid;
 
         const name = if (line.str) |s|
@@ -488,7 +488,7 @@ const Builder = struct {
         try self.name_index.put(idx, name);
     }
 
-    fn addLevel(self: *Builder, idx: u32, line: *const Line) Error!void {
+    fn addLevel(self: *Builder, idx: u32, line: *const LineSchema) Error!void {
         if (self.level_index.contains(idx)) return error.Invalid;
 
         const level = try self.createLevel(
@@ -514,7 +514,7 @@ const Builder = struct {
         try self.level_index.put(idx, level);
     }
 
-    fn addExpr(self: *Builder, idx: u32, line: *const Line) Error!void {
+    fn addExpr(self: *Builder, idx: u32, line: *const LineSchema) Error!void {
         if (self.expr_index.contains(idx)) return error.Invalid;
 
         const expr = if (line.bvar) |v|
@@ -570,7 +570,7 @@ const Builder = struct {
         try self.expr_index.put(idx, expr);
     }
 
-    fn binder(self: *Builder, v: BinderLine) Error!Binder {
+    fn binder(self: *Builder, v: BinderSchema) Error!Binder {
         return .{
             .name = try self.nameRef(v.name),
             .type = try self.exprRef(v.type),
@@ -625,7 +625,7 @@ const Builder = struct {
         }
     }
 
-    fn addDecl(self: *Builder, line: *const Line) Error!void {
+    fn addDecl(self: *Builder, line: *const LineSchema) Error!void {
         if (line.axiom) |v| {
             const head = try self.declHead(v.name, v.levelParams, v.type, null);
             try self.decls.append(self.alloc, .{ .axiom = .{
@@ -681,7 +681,7 @@ const Builder = struct {
         } else return error.Invalid;
     }
 
-    fn addInductive(self: *Builder, v: Inductive) Error!void {
+    fn addInductive(self: *Builder, v: InductiveSchema) Error!void {
         if (v.types.len == 0) return error.Invalid;
 
         var first_name: ?*const Name = null;
@@ -753,7 +753,7 @@ fn checkValueDepth(line: []const u8) Error!void {
     }
 }
 
-// Parsing is typed: `Line` is the schema and std.json generates the
+// Parsing is typed: `LineSchema` is the schema and std.json generates the
 // parser at comptime. Each line is parsed into a scratch arena reset
 // per line, then converted into the node graph.
 /// Parse lean4export NDJSON (format 3.1.0) into names, levels,
@@ -778,7 +778,7 @@ pub fn parse(alloc: Allocator, src: []const u8) Error!Env {
 
         _ = scratch.reset(.retain_capacity);
         const line = std.json.parseFromSliceLeaky(
-            Line,
+            LineSchema,
             scratch.allocator(),
             text,
             .{},

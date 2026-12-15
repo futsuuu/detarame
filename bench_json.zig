@@ -4,21 +4,21 @@
 const std = @import("std");
 const lean4export = @import("src/lean4export.zig");
 
-const NameStr = struct { pre: u32, str: []const u8 };
-const NameNum = struct { pre: u32, i: u32 };
-const Const = struct { name: u32, us: []const u32 };
-const App = struct { @"fn": u32, arg: u32 };
-const Binder = struct {
+const NameStringSchema = struct { pre: u32, str: []const u8 };
+const NameNumberSchema = struct { pre: u32, i: u32 };
+const ConstantSchema = struct { name: u32, us: []const u32 };
+const ApplicationSchema = struct { @"fn": u32, arg: u32 };
+const BinderSchema = struct {
     name: u32,
     type: u32,
     body: u32,
     binderInfo: enum { default, implicit, strictImplicit, instImplicit },
 };
-const Let = struct { name: u32, type: u32, value: u32, body: u32, nondep: bool };
-const Proj = struct { typeName: u32, idx: u32, @"struct": u32 };
-const Mdata = struct { expr: u32, data: std.json.Value };
-const Axiom = struct { name: u32, levelParams: []const u32, type: u32, isUnsafe: bool };
-const Def = struct {
+const LetSchema = struct { name: u32, type: u32, value: u32, body: u32, nondep: bool };
+const ProjectionSchema = struct { typeName: u32, idx: u32, @"struct": u32 };
+const MetadataSchema = struct { expr: u32, data: std.json.Value };
+const AxiomSchema = struct { name: u32, levelParams: []const u32, type: u32, isUnsafe: bool };
+const DefinitionSchema = struct {
     name: u32,
     levelParams: []const u32,
     type: u32,
@@ -27,8 +27,8 @@ const Def = struct {
     safety: enum { unsafe, safe, partial },
     all: []const u32,
 };
-const Thm = struct { name: u32, levelParams: []const u32, type: u32, value: u32, all: []const u32 };
-const Opaque = struct {
+const TheoremSchema = struct { name: u32, levelParams: []const u32, type: u32, value: u32, all: []const u32 };
+const OpaqueSchema = struct {
     name: u32,
     levelParams: []const u32,
     type: u32,
@@ -36,13 +36,13 @@ const Opaque = struct {
     isUnsafe: bool,
     all: []const u32,
 };
-const Quot = struct {
+const QuotientSchema = struct {
     name: u32,
     levelParams: []const u32,
     type: u32,
     kind: enum { type, ctor, lift, ind },
 };
-const IndType = struct {
+const InductiveTypeSchema = struct {
     name: u32,
     levelParams: []const u32,
     type: u32,
@@ -55,7 +55,7 @@ const IndType = struct {
     isUnsafe: bool,
     isReflexive: bool,
 };
-const Ctor = struct {
+const ConstructorSchema = struct {
     name: u32,
     levelParams: []const u32,
     type: u32,
@@ -65,8 +65,8 @@ const Ctor = struct {
     numFields: u32,
     isUnsafe: bool,
 };
-const Rule = struct { ctor: u32, nfields: u32, rhs: u32 };
-const Rec = struct {
+const RecursorRuleSchema = struct { ctor: u32, nfields: u32, rhs: u32 };
+const RecursorSchema = struct {
     name: u32,
     levelParams: []const u32,
     type: u32,
@@ -75,16 +75,16 @@ const Rec = struct {
     numIndices: u32,
     numMotives: u32,
     numMinors: u32,
-    rules: []const Rule,
+    rules: []const RecursorRuleSchema,
     k: bool,
     isUnsafe: bool,
 };
-const Inductive = struct {
-    types: []const IndType,
-    ctors: []const Ctor,
-    recs: []const Rec,
+const InductiveSchema = struct {
+    types: []const InductiveTypeSchema,
+    ctors: []const ConstructorSchema,
+    recs: []const RecursorSchema,
 };
-const Meta = struct {
+const MetaSchema = struct {
     exporter: struct { name: []const u8, version: []const u8 },
     format: struct { version: []const u8 },
     lean: struct { githash: []const u8, version: []const u8 },
@@ -92,21 +92,21 @@ const Meta = struct {
 
 // Ordered roughly by frequency in real exports: std.json dispatches
 // struct fields by linear scan in declaration order.
-const Line = struct {
+const LineSchema = struct {
     ie: ?u32 = null,
-    app: ?App = null,
-    lam: ?Binder = null,
+    app: ?ApplicationSchema = null,
+    lam: ?BinderSchema = null,
     in: ?u32 = null,
-    forallE: ?Binder = null,
-    str: ?NameStr = null,
-    num: ?NameNum = null,
-    @"const": ?Const = null,
+    forallE: ?BinderSchema = null,
+    str: ?NameStringSchema = null,
+    num: ?NameNumberSchema = null,
+    @"const": ?ConstantSchema = null,
     bvar: ?u32 = null,
-    def: ?Def = null,
-    thm: ?Thm = null,
-    letE: ?Let = null,
-    inductive: ?Inductive = null,
-    proj: ?Proj = null,
+    def: ?DefinitionSchema = null,
+    thm: ?TheoremSchema = null,
+    letE: ?LetSchema = null,
+    inductive: ?InductiveSchema = null,
+    proj: ?ProjectionSchema = null,
     il: ?u32 = null,
     sort: ?u32 = null,
     natVal: ?[]const u8 = null,
@@ -115,11 +115,11 @@ const Line = struct {
     max: ?[2]u32 = null,
     strVal: ?[]const u8 = null,
     imax: ?[2]u32 = null,
-    quot: ?Quot = null,
-    axiom: ?Axiom = null,
-    @"opaque": ?Opaque = null,
-    mdata: ?Mdata = null,
-    meta: ?Meta = null,
+    quot: ?QuotientSchema = null,
+    axiom: ?AxiomSchema = null,
+    @"opaque": ?OpaqueSchema = null,
+    mdata: ?MetadataSchema = null,
+    meta: ?MetaSchema = null,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -141,7 +141,7 @@ pub fn main(init: std.process.Init) !void {
             var lines = std.mem.splitScalar(u8, src, '\n');
             while (lines.next()) |line| {
                 if (line.len == 0) continue;
-                const v = try std.json.parseFromSliceLeaky(Line, a, line, .{});
+                const v = try std.json.parseFromSliceLeaky(LineSchema, a, line, .{});
                 total += @intFromBool(v.app != null) + @intFromBool(v.def != null);
             }
         } else if (std.mem.eql(u8, mode, "value")) {
