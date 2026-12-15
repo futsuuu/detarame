@@ -1,4 +1,4 @@
-//! lean4export NDJSON -> struct-of-arrays tables.
+//! lean4export NDJSON -> names, levels, expressions, declarations.
 //!
 //! The export format (version 3.1.0) is one JSON object per line: a `meta`
 //! header, then Name / Level / Expr definitions carrying explicit indices
@@ -8,7 +8,7 @@
 //! Parsing is typed: `Line` below is the schema, and
 //! `std.json.parseFromSliceLeaky` generates a parser for it at comptime.
 //! Each line is parsed into a scratch arena that is reset per line, then
-//! converted into the SoA tables; strings without escapes stay as slices
+//! converted into the node graph; strings without escapes stay as slices
 //! into the input buffer, so `Env` borrows from `src` and must not
 //! outlive it.
 //!
@@ -17,31 +17,76 @@
 //!   - `error.Invalid`     -> the input is malformed / ill-formed: reject (1)
 //!   - `error.Unsupported` -> well-formed but beyond this checker: decline (2)
 //!
-//! Terms live in SoA tables addressed by u32 slots. The export's own
-//! indices are translated through hash maps, so a sparse or huge index in
-//! adversarial input cannot force a huge allocation.
+//! Nodes are arena-allocated tagged unions referenced by pointer. The
+//! export's own indices are translated through hash maps, so a sparse or
+//! huge index in adversarial input cannot force a huge allocation. Names
+//! are interned structurally, so two occurrences of the same name are the
+//! same pointer and name identity is pointer equality; that is what makes
+//! renamed-duplicate declaration collisions detectable.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const Error = error{ Invalid, Unsupported, OutOfMemory };
 
-pub const NameKind = enum { anonymous, str, num };
-pub const LevelKind = enum { zero, succ, max, imax, param };
-pub const ExprKind = enum {
-    bvar,
-    sort,
-    @"const",
-    app,
-    lam,
-    forall_e,
-    let_e,
-    proj,
-    nat_val,
-    str_val,
-    mdata,
+pub const Name = union(enum) {
+    anonymous,
+    str: struct { pre: *const Name, str: []const u8 },
+    num: struct { pre: *const Name, i: u64 },
 };
-pub const DeclKind = enum { axiom, def, thm, @"opaque", quot, inductive };
+
+pub const anonymous_name: Name = .anonymous;
+
+pub const LevelPair = struct { lhs: *const Level, rhs: *const Level };
+
+pub const Level = union(enum) {
+    zero,
+    succ: *const Level,
+    max: LevelPair,
+    imax: LevelPair,
+    param: *const Name,
+};
+
+pub const zero_level: Level = .zero;
+
+pub const BinderInfo = enum { default, implicit, strictImplicit, instImplicit };
+
+pub const Binder = struct {
+    name: *const Name,
+    type: *const Expr,
+    body: *const Expr,
+    binder_info: BinderInfo,
+};
+
+pub const Expr = union(enum) {
+    /// de Bruijn index. Wider than the export's u32 because shifting a
+    /// term under binders can push an index past the exported range.
+    bvar: u64,
+    sort: *const Level,
+    @"const": struct {
+        name: *const Name,
+        levels: []const *const Level,
+    },
+    app: struct { @"fn": *const Expr, arg: *const Expr },
+    lam: Binder,
+    forall_e: Binder,
+    let_e: struct {
+        name: *const Name,
+        type: *const Expr,
+        value: *const Expr,
+        body: *const Expr,
+        nondep: bool,
+    },
+    proj: struct {
+        type_name: *const Name,
+        idx: u32,
+        @"struct": *const Expr,
+    },
+    nat_val: []const u8,
+    str_val: []const u8,
+    // No mdata variant: metadata is transparent to the kernel, so the
+    // parser resolves an mdata index directly to the inner expression.
+};
 
 pub const Hints = union(enum) {
     @"opaque",
@@ -49,59 +94,73 @@ pub const Hints = union(enum) {
     regular: u32,
 };
 
-pub const Decl = struct {
-    kind: DeclKind,
-    /// Canonical (structural) name id; 0 is the anonymous name.
-    name: u32,
-    name_slot: u32 = 0,
-    level_params: []const u32 = &.{}, // name slots
-    type_expr: ?u32 = null,
-    value_expr: ?u32 = null,
-    /// Unsafe / partial declarations: safe declarations may not use them.
-    is_unsafe: bool = false,
-    hints: Hints = .@"opaque",
-    /// Size of the mutual group (`all`); >1 is not yet supported.
-    all_len: u32 = 1,
-    /// For inductives: counts of types / ctors / recs.
-    aux: [3]u32 = .{ 0, 0, 0 },
+pub const QuotKind = enum { type, ctor, lift, ind };
+
+pub const Decl = union(enum) {
+    axiom: struct {
+        name: *const Name,
+        level_params: []const *const Name,
+        type: *const Expr,
+        is_unsafe: bool,
+    },
+    def: struct {
+        name: *const Name,
+        level_params: []const *const Name,
+        type: *const Expr,
+        value: *const Expr,
+        hints: Hints,
+        /// Unsafe and partial definitions both count here: safe
+        /// declarations may not reference them.
+        is_unsafe: bool,
+        /// Size of the mutual group (`all`); >1 is not yet supported.
+        all_len: u32,
+    },
+    thm: struct {
+        name: *const Name,
+        level_params: []const *const Name,
+        type: *const Expr,
+        value: *const Expr,
+        all_len: u32,
+    },
+    @"opaque": struct {
+        name: *const Name,
+        level_params: []const *const Name,
+        type: *const Expr,
+        value: *const Expr,
+        is_unsafe: bool,
+        all_len: u32,
+    },
+    quot: struct {
+        name: *const Name,
+        level_params: []const *const Name,
+        type: *const Expr,
+        kind: QuotKind,
+    },
+    /// Only the first type's name and the group sizes are kept for now;
+    /// the checker declines inductive declarations wholesale.
+    inductive: struct {
+        name: *const Name,
+        num_types: u32,
+        num_ctors: u32,
+        num_recs: u32,
+    },
+
+    pub fn name(self: Decl) *const Name {
+        return switch (self) {
+            inline else => |d| d.name,
+        };
+    }
 };
 
+pub const DeclKind = std.meta.Tag(Decl);
+
 pub const Env = struct {
-    // Names (SoA). Slot 0 is the predefined anonymous name.
-    name_kind: []const NameKind,
-    name_pre: []const u32, // slot of the prefix name
-    name_canon: []const u32, // structural identity, for collision checks
-    name_str: []const []const u8,
-    name_num: []const u64,
-
-    // Levels (SoA). Slot 0 is the predefined level zero.
-    level_kind: []const LevelKind,
-    level_a: []const u32,
-    level_b: []const u32,
-
-    // Expressions (SoA). Field meaning depends on kind:
-    //   bvar:  aux = de Bruijn index
-    //   sort:  a = level slot
-    //   const: a = name slot, pool[off..off+len] = universe level slots
-    //   app:   a = fn, b = arg
-    //   lam / forall_e: a = binder name slot, b = type, c = body,
-    //                   aux = binderInfo (0 default, 1 implicit,
-    //                         2 strictImplicit, 3 instImplicit)
-    //   let_e: a = name slot, b = type, c = value, d = body, aux = nondep
-    //   proj:  a = type name slot, b = struct expr, aux = field index
-    //   nat_val / str_val: data = literal text
-    //   mdata: a = inner expr
-    expr_kind: []const ExprKind,
-    expr_a: []const u32,
-    expr_b: []const u32,
-    expr_c: []const u32,
-    expr_d: []const u32,
-    expr_aux: []const u64,
-    expr_data: []const []const u8,
-    expr_pool_off: []const u32,
-    expr_pool_len: []const u32,
-    pool: []const u32,
-
+    /// Every defined name in definition order; `names[0]` is anonymous.
+    names: []const *const Name,
+    /// Every defined level in definition order; `levels[0]` is zero.
+    levels: []const *const Level,
+    /// Every defined expression in definition order.
+    exprs: []const *const Expr,
     decls: []const Decl,
     format_version: []const u8,
     lean_version: []const u8,
@@ -109,7 +168,7 @@ pub const Env = struct {
     pub fn declCount(self: *const Env, kind: DeclKind) usize {
         var n: usize = 0;
         for (self.decls) |d| {
-            if (d.kind == kind) n += 1;
+            if (std.meta.activeTag(d) == kind) n += 1;
         }
         return n;
     }
@@ -121,14 +180,13 @@ pub const Env = struct {
 // without a fixed shape (string-or-object, and arbitrary metadata), so
 // they stay as `std.json.Value` and are validated by hand.
 
-const BinderInfo = enum { default, implicit, strictImplicit, instImplicit };
 const Safety = enum { unsafe, safe, partial };
 
 const NameStr = struct { pre: u32, str: []const u8 };
 const NameNum = struct { pre: u32, i: u32 };
 const Const = struct { name: u32, us: []const u32 };
 const App = struct { @"fn": u32, arg: u32 };
-const Binder = struct {
+const BinderLine = struct {
     name: u32,
     type: u32,
     body: u32,
@@ -177,7 +235,7 @@ const Quot = struct {
     name: u32,
     levelParams: []const u32,
     type: u32,
-    kind: enum { type, ctor, lift, ind },
+    kind: QuotKind,
 };
 const IndType = struct {
     name: u32,
@@ -234,9 +292,9 @@ const Meta = struct {
 const Line = struct {
     ie: ?u32 = null,
     app: ?App = null,
-    lam: ?Binder = null,
+    lam: ?BinderLine = null,
     in: ?u32 = null,
-    forallE: ?Binder = null,
+    forallE: ?BinderLine = null,
     str: ?NameStr = null,
     num: ?NameNum = null,
     @"const": ?Const = null,
@@ -276,39 +334,51 @@ const Line = struct {
 
 // -- builder ---------------------------------------------------------------
 
+/// Hash/equality for name interning. Prefixes are already interned when a
+/// name is built, so comparing them by pointer is structural equality.
+const NameContext = struct {
+    pub fn hash(_: NameContext, name: Name) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        switch (name) {
+            .anonymous => hasher.update("anonymous"),
+            .str => |s| {
+                hasher.update("str");
+                std.hash.autoHash(&hasher, @intFromPtr(s.pre));
+                hasher.update(s.str);
+            },
+            .num => |n| {
+                hasher.update("num");
+                std.hash.autoHash(&hasher, @intFromPtr(n.pre));
+                std.hash.autoHash(&hasher, n.i);
+            },
+        }
+        return hasher.final();
+    }
+
+    pub fn eql(_: NameContext, a: Name, b: Name) bool {
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+        return switch (a) {
+            .anonymous => true,
+            .str => |s| s.pre == b.str.pre and std.mem.eql(u8, s.str, b.str.str),
+            .num => |n| n.pre == b.num.pre and n.i == b.num.i,
+        };
+    }
+};
+
 const Builder = struct {
     alloc: Allocator,
     src: []const u8,
 
-    name_index: std.AutoHashMap(u32, u32),
-    level_index: std.AutoHashMap(u32, u32),
-    expr_index: std.AutoHashMap(u32, u32),
+    name_index: std.AutoHashMap(u32, *const Name),
+    level_index: std.AutoHashMap(u32, *const Level),
+    expr_index: std.AutoHashMap(u32, *const Expr),
+    interned_names: std.HashMap(Name, *const Name, NameContext, 80),
 
-    name_kind: std.ArrayList(NameKind) = .empty,
-    name_pre: std.ArrayList(u32) = .empty,
-    name_canon: std.ArrayList(u32) = .empty,
-    name_str: std.ArrayList([]const u8) = .empty,
-    name_num: std.ArrayList(u64) = .empty,
-    canon_of: std.StringHashMap(u32),
-    next_canon: u32 = 1, // 0 = anonymous
-
-    level_kind: std.ArrayList(LevelKind) = .empty,
-    level_a: std.ArrayList(u32) = .empty,
-    level_b: std.ArrayList(u32) = .empty,
-
-    expr_kind: std.ArrayList(ExprKind) = .empty,
-    expr_a: std.ArrayList(u32) = .empty,
-    expr_b: std.ArrayList(u32) = .empty,
-    expr_c: std.ArrayList(u32) = .empty,
-    expr_d: std.ArrayList(u32) = .empty,
-    expr_aux: std.ArrayList(u64) = .empty,
-    expr_data: std.ArrayList([]const u8) = .empty,
-    expr_pool_off: std.ArrayList(u32) = .empty,
-    expr_pool_len: std.ArrayList(u32) = .empty,
-    pool: std.ArrayList(u32) = .empty,
-
+    names: std.ArrayList(*const Name) = .empty,
+    levels: std.ArrayList(*const Level) = .empty,
+    exprs: std.ArrayList(*const Expr) = .empty,
     decls: std.ArrayList(Decl) = .empty,
-    declared: std.AutoHashMap(u32, void),
+    declared: std.AutoHashMap(*const Name, void),
 
     fn init(alloc: Allocator, src: []const u8) Builder {
         return .{
@@ -317,23 +387,41 @@ const Builder = struct {
             .name_index = .init(alloc),
             .level_index = .init(alloc),
             .expr_index = .init(alloc),
-            .canon_of = .init(alloc),
+            .interned_names = .init(alloc),
             .declared = .init(alloc),
         };
     }
 
     fn seedPredefined(self: *Builder) Error!void {
-        try self.name_index.put(0, 0);
-        try self.name_kind.append(self.alloc, .anonymous);
-        try self.name_pre.append(self.alloc, 0);
-        try self.name_canon.append(self.alloc, 0);
-        try self.name_str.append(self.alloc, "");
-        try self.name_num.append(self.alloc, 0);
+        const anon = try self.internName(.anonymous);
+        try self.name_index.put(0, anon);
+        try self.names.append(self.alloc, anon);
 
-        try self.level_index.put(0, 0);
-        try self.level_kind.append(self.alloc, .zero);
-        try self.level_a.append(self.alloc, 0);
-        try self.level_b.append(self.alloc, 0);
+        try self.level_index.put(0, &zero_level);
+        try self.levels.append(self.alloc, &zero_level);
+    }
+
+    fn internName(self: *Builder, name: Name) Error!*const Name {
+        const gop = try self.interned_names.getOrPut(name);
+        if (!gop.found_existing) {
+            const node = try self.alloc.create(Name);
+            node.* = name;
+            gop.key_ptr.* = name;
+            gop.value_ptr.* = node;
+        }
+        return gop.value_ptr.*;
+    }
+
+    fn createLevel(self: *Builder, level: Level) Error!*const Level {
+        const node = try self.alloc.create(Level);
+        node.* = level;
+        return node;
+    }
+
+    fn createExpr(self: *Builder, expr: Expr) Error!*const Expr {
+        const node = try self.alloc.create(Expr);
+        node.* = expr;
+        return node;
     }
 
     /// Strings parsed without escapes borrow from `src`; escaped ones
@@ -345,249 +433,186 @@ const Builder = struct {
         return self.alloc.dupe(u8, s);
     }
 
-    fn nameRef(self: *Builder, idx: u32) Error!u32 {
+    fn nameRef(self: *Builder, idx: u32) Error!*const Name {
         return self.name_index.get(idx) orelse error.Invalid;
     }
 
-    fn levelRef(self: *Builder, idx: u32) Error!u32 {
+    fn levelRef(self: *Builder, idx: u32) Error!*const Level {
         return self.level_index.get(idx) orelse error.Invalid;
     }
 
-    fn exprRef(self: *Builder, idx: u32) Error!u32 {
+    fn exprRef(self: *Builder, idx: u32) Error!*const Expr {
         return self.expr_index.get(idx) orelse error.Invalid;
-    }
-
-    fn nameRefList(self: *Builder, idxs: []const u32) Error![]const u32 {
-        const out = try self.alloc.alloc(u32, idxs.len);
-        for (idxs, out) |idx, *slot| slot.* = try self.nameRef(idx);
-        return out;
     }
 
     fn checkNameRefs(self: *Builder, idxs: []const u32) Error!void {
         for (idxs) |idx| _ = try self.nameRef(idx);
     }
 
-    fn levelParams(self: *Builder, idxs: []const u32) Error![]const u32 {
-        const params = try self.nameRefList(idxs);
+    fn levelParams(
+        self: *Builder,
+        idxs: []const u32,
+    ) Error![]const *const Name {
+        const params = try self.alloc.alloc(*const Name, idxs.len);
+        for (idxs, params) |idx, *param| param.* = try self.nameRef(idx);
         for (params, 0..) |p, i| {
             for (params[i + 1 ..]) |q| {
-                if (self.name_canon.items[p] == self.name_canon.items[q])
-                    return error.Invalid; // duplicate universe parameter
+                if (p == q) return error.Invalid; // duplicate universe parameter
             }
         }
         return params;
     }
 
-    fn declareName(self: *Builder, name_slot: u32) Error!u32 {
-        const canon = self.name_canon.items[name_slot];
-        if (canon == 0) return error.Invalid; // anonymous declaration name
-        const gop = try self.declared.getOrPut(canon);
+    fn declareName(self: *Builder, name: *const Name) Error!void {
+        if (name.* == .anonymous) return error.Invalid;
+        const gop = try self.declared.getOrPut(name);
         if (gop.found_existing) return error.Invalid; // name collision
-        return canon;
     }
 
     // -- names -------------------------------------------------------------
 
     fn addName(self: *Builder, idx: u32, line: *const Line) Error!void {
         if (self.name_index.contains(idx)) return error.Invalid;
-        const slot: u32 = @intCast(self.name_kind.items.len);
 
-        if (line.str) |s| {
-            const pre = try self.nameRef(s.pre);
-            const str = try self.keepStr(s.str);
-            const canon = try self.internCanon(pre, .str, str, 0);
-            try self.name_kind.append(self.alloc, .str);
-            try self.name_pre.append(self.alloc, pre);
-            try self.name_canon.append(self.alloc, canon);
-            try self.name_str.append(self.alloc, str);
-            try self.name_num.append(self.alloc, 0);
-        } else if (line.num) |n| {
-            const pre = try self.nameRef(n.pre);
-            const canon = try self.internCanon(pre, .num, "", n.i);
-            try self.name_kind.append(self.alloc, .num);
-            try self.name_pre.append(self.alloc, pre);
-            try self.name_canon.append(self.alloc, canon);
-            try self.name_str.append(self.alloc, "");
-            try self.name_num.append(self.alloc, n.i);
-        } else return error.Invalid;
+        const name = if (line.str) |s|
+            try self.internName(.{ .str = .{
+                .pre = try self.nameRef(s.pre),
+                .str = try self.keepStr(s.str),
+            } })
+        else if (line.num) |n|
+            try self.internName(.{ .num = .{
+                .pre = try self.nameRef(n.pre),
+                .i = n.i,
+            } })
+        else
+            return error.Invalid;
 
-        try self.name_index.put(idx, slot);
-    }
-
-    fn internCanon(
-        self: *Builder,
-        pre_slot: u32,
-        kind: NameKind,
-        str: []const u8,
-        num: u64,
-    ) Error!u32 {
-        const pre_canon = self.name_canon.items[pre_slot];
-        const key = switch (kind) {
-            .str => try std.fmt.allocPrint(
-                self.alloc,
-                "{d}\x00s{s}",
-                .{ pre_canon, str },
-            ),
-            .num => try std.fmt.allocPrint(
-                self.alloc,
-                "{d}\x00n{d}",
-                .{ pre_canon, num },
-            ),
-            .anonymous => unreachable,
-        };
-        const gop = try self.canon_of.getOrPut(key);
-        if (!gop.found_existing) {
-            gop.value_ptr.* = self.next_canon;
-            self.next_canon += 1;
-        }
-        return gop.value_ptr.*;
+        try self.names.append(self.alloc, name);
+        try self.name_index.put(idx, name);
     }
 
     // -- levels ------------------------------------------------------------
 
     fn addLevel(self: *Builder, idx: u32, line: *const Line) Error!void {
         if (self.level_index.contains(idx)) return error.Invalid;
-        const slot: u32 = @intCast(self.level_kind.items.len);
 
-        var kind: LevelKind = undefined;
-        var a: u32 = 0;
-        var b: u32 = 0;
-        if (line.succ) |v| {
-            kind = .succ;
-            a = try self.levelRef(v);
-        } else if (line.max) |v| {
-            kind = .max;
-            a = try self.levelRef(v[0]);
-            b = try self.levelRef(v[1]);
-        } else if (line.imax) |v| {
-            kind = .imax;
-            a = try self.levelRef(v[0]);
-            b = try self.levelRef(v[1]);
-        } else if (line.param) |v| {
-            kind = .param;
-            a = try self.nameRef(v);
-        } else return error.Invalid;
+        const level = try self.createLevel(
+            if (line.succ) |v|
+                .{ .succ = try self.levelRef(v) }
+            else if (line.max) |v|
+                .{ .max = .{
+                    .lhs = try self.levelRef(v[0]),
+                    .rhs = try self.levelRef(v[1]),
+                } }
+            else if (line.imax) |v|
+                .{ .imax = .{
+                    .lhs = try self.levelRef(v[0]),
+                    .rhs = try self.levelRef(v[1]),
+                } }
+            else if (line.param) |v|
+                .{ .param = try self.nameRef(v) }
+            else
+                return error.Invalid,
+        );
 
-        try self.level_kind.append(self.alloc, kind);
-        try self.level_a.append(self.alloc, a);
-        try self.level_b.append(self.alloc, b);
-        try self.level_index.put(idx, slot);
+        try self.levels.append(self.alloc, level);
+        try self.level_index.put(idx, level);
     }
 
     // -- expressions ---------------------------------------------------------
 
     fn addExpr(self: *Builder, idx: u32, line: *const Line) Error!void {
         if (self.expr_index.contains(idx)) return error.Invalid;
-        const slot: u32 = @intCast(self.expr_kind.items.len);
 
-        var kind: ExprKind = undefined;
-        var a: u32 = 0;
-        var b: u32 = 0;
-        var c: u32 = 0;
-        var d: u32 = 0;
-        var aux: u64 = 0;
-        var data: []const u8 = "";
-        var pool_off: u32 = @intCast(self.pool.items.len);
-        var pool_len: u32 = 0;
-
-        if (line.bvar) |v| {
-            kind = .bvar;
-            aux = v;
-        } else if (line.sort) |v| {
-            kind = .sort;
-            a = try self.levelRef(v);
-        } else if (line.@"const") |v| {
-            kind = .@"const";
-            a = try self.nameRef(v.name);
-            for (v.us) |u| {
-                try self.pool.append(self.alloc, try self.levelRef(u));
-                pool_len += 1;
-            }
-        } else if (line.app) |v| {
-            kind = .app;
-            a = try self.exprRef(v.@"fn");
-            b = try self.exprRef(v.arg);
-        } else if (line.lam) |v| {
-            kind = .lam;
-            a = try self.nameRef(v.name);
-            b = try self.exprRef(v.type);
-            c = try self.exprRef(v.body);
-            aux = @backingInt(v.binderInfo);
-        } else if (line.forallE) |v| {
-            kind = .forall_e;
-            a = try self.nameRef(v.name);
-            b = try self.exprRef(v.type);
-            c = try self.exprRef(v.body);
-            aux = @backingInt(v.binderInfo);
-        } else if (line.letE) |v| {
-            kind = .let_e;
-            a = try self.nameRef(v.name);
-            b = try self.exprRef(v.type);
-            c = try self.exprRef(v.value);
-            d = try self.exprRef(v.body);
-            aux = @intFromBool(v.nondep);
-        } else if (line.proj) |v| {
-            kind = .proj;
-            a = try self.nameRef(v.typeName);
-            b = try self.exprRef(v.@"struct");
-            aux = v.idx;
-        } else if (line.natVal) |v| {
-            kind = .nat_val;
-            data = try self.keepStr(v);
+        const expr = if (line.bvar) |v|
+            try self.createExpr(.{ .bvar = v })
+        else if (line.sort) |v|
+            try self.createExpr(.{ .sort = try self.levelRef(v) })
+        else if (line.@"const") |v| blk: {
+            const levels = try self.alloc.alloc(*const Level, v.us.len);
+            for (v.us, levels) |u, *level| level.* = try self.levelRef(u);
+            break :blk try self.createExpr(.{ .@"const" = .{
+                .name = try self.nameRef(v.name),
+                .levels = levels,
+            } });
+        } else if (line.app) |v|
+            try self.createExpr(.{ .app = .{
+                .@"fn" = try self.exprRef(v.@"fn"),
+                .arg = try self.exprRef(v.arg),
+            } })
+        else if (line.lam) |v|
+            try self.createExpr(.{ .lam = try self.binder(v) })
+        else if (line.forallE) |v|
+            try self.createExpr(.{ .forall_e = try self.binder(v) })
+        else if (line.letE) |v|
+            try self.createExpr(.{ .let_e = .{
+                .name = try self.nameRef(v.name),
+                .type = try self.exprRef(v.type),
+                .value = try self.exprRef(v.value),
+                .body = try self.exprRef(v.body),
+                .nondep = v.nondep,
+            } })
+        else if (line.proj) |v|
+            try self.createExpr(.{ .proj = .{
+                .type_name = try self.nameRef(v.typeName),
+                .idx = v.idx,
+                .@"struct" = try self.exprRef(v.@"struct"),
+            } })
+        else if (line.natVal) |v| blk: {
+            const data = try self.keepStr(v);
             if (data.len == 0) return error.Invalid;
             for (data) |ch| {
                 if (!std.ascii.isDigit(ch)) return error.Invalid;
             }
-        } else if (line.strVal) |v| {
-            kind = .str_val;
-            data = try self.keepStr(v);
-        } else if (line.mdata) |v| {
-            kind = .mdata;
-            a = try self.exprRef(v.expr);
-        } else return error.Invalid;
+            break :blk try self.createExpr(.{ .nat_val = data });
+        } else if (line.strVal) |v|
+            try self.createExpr(.{ .str_val = try self.keepStr(v) })
+        else if (line.mdata) |v|
+            // Metadata does not affect checking; alias the inner expr.
+            try self.exprRef(v.expr)
+        else
+            return error.Invalid;
 
-        if (kind != .@"const") pool_off = 0;
-        try self.expr_kind.append(self.alloc, kind);
-        try self.expr_a.append(self.alloc, a);
-        try self.expr_b.append(self.alloc, b);
-        try self.expr_c.append(self.alloc, c);
-        try self.expr_d.append(self.alloc, d);
-        try self.expr_aux.append(self.alloc, aux);
-        try self.expr_data.append(self.alloc, data);
-        try self.expr_pool_off.append(self.alloc, pool_off);
-        try self.expr_pool_len.append(self.alloc, pool_len);
-        try self.expr_index.put(idx, slot);
+        try self.exprs.append(self.alloc, expr);
+        try self.expr_index.put(idx, expr);
+    }
+
+    fn binder(self: *Builder, v: BinderLine) Error!Binder {
+        return .{
+            .name = try self.nameRef(v.name),
+            .type = try self.exprRef(v.type),
+            .body = try self.exprRef(v.body),
+            .binder_info = v.binderInfo,
+        };
     }
 
     // -- declarations --------------------------------------------------------
 
-    const DeclOpts = struct {
-        is_unsafe: bool = false,
-        hints: Hints = .@"opaque",
-        all_len: u32 = 1,
+    /// The parts every simple declaration shares, validated in one place:
+    /// the name must be fresh, level parameters must not repeat, and all
+    /// referenced indices must exist.
+    const DeclHead = struct {
+        name: *const Name,
+        level_params: []const *const Name,
+        type: *const Expr,
+        value: ?*const Expr,
     };
 
-    fn addSimpleDecl(
+    fn declHead(
         self: *Builder,
-        kind: DeclKind,
         name_idx: u32,
-        level_params: []const u32,
+        level_param_idxs: []const u32,
         type_idx: u32,
         value_idx: ?u32,
-        opts: DeclOpts,
-    ) Error!void {
-        const name_slot = try self.nameRef(name_idx);
-        try self.decls.append(self.alloc, .{
-            .kind = kind,
-            .name = try self.declareName(name_slot),
-            .name_slot = name_slot,
-            .level_params = try self.levelParams(level_params),
-            .type_expr = try self.exprRef(type_idx),
-            .value_expr = if (value_idx) |v| try self.exprRef(v) else null,
-            .is_unsafe = opts.is_unsafe,
-            .hints = opts.hints,
-            .all_len = opts.all_len,
-        });
+    ) Error!DeclHead {
+        const name = try self.nameRef(name_idx);
+        try self.declareName(name);
+        return .{
+            .name = name,
+            .level_params = try self.levelParams(level_param_idxs),
+            .type = try self.exprRef(type_idx),
+            .value = if (value_idx) |v| try self.exprRef(v) else null,
+        };
     }
 
     fn parseHints(v: std.json.Value) Error!Hints {
@@ -612,29 +637,55 @@ const Builder = struct {
 
     fn addDecl(self: *Builder, line: *const Line) Error!void {
         if (line.axiom) |v| {
-            try self.addSimpleDecl(.axiom, v.name, v.levelParams, v.type, null, .{
+            const head = try self.declHead(v.name, v.levelParams, v.type, null);
+            try self.decls.append(self.alloc, .{ .axiom = .{
+                .name = head.name,
+                .level_params = head.level_params,
+                .type = head.type,
                 .is_unsafe = v.isUnsafe,
-            });
+            } });
         } else if (line.def) |v| {
             try self.checkNameRefs(v.all);
-            try self.addSimpleDecl(.def, v.name, v.levelParams, v.type, v.value, .{
+            const hints = try parseHints(v.hints);
+            const head = try self.declHead(v.name, v.levelParams, v.type, v.value);
+            try self.decls.append(self.alloc, .{ .def = .{
+                .name = head.name,
+                .level_params = head.level_params,
+                .type = head.type,
+                .value = head.value.?,
+                .hints = hints,
                 .is_unsafe = v.safety != .safe,
-                .hints = try parseHints(v.hints),
                 .all_len = @intCast(v.all.len),
-            });
+            } });
         } else if (line.thm) |v| {
             try self.checkNameRefs(v.all);
-            try self.addSimpleDecl(.thm, v.name, v.levelParams, v.type, v.value, .{
+            const head = try self.declHead(v.name, v.levelParams, v.type, v.value);
+            try self.decls.append(self.alloc, .{ .thm = .{
+                .name = head.name,
+                .level_params = head.level_params,
+                .type = head.type,
+                .value = head.value.?,
                 .all_len = @intCast(v.all.len),
-            });
+            } });
         } else if (line.@"opaque") |v| {
             try self.checkNameRefs(v.all);
-            try self.addSimpleDecl(.@"opaque", v.name, v.levelParams, v.type, v.value, .{
+            const head = try self.declHead(v.name, v.levelParams, v.type, v.value);
+            try self.decls.append(self.alloc, .{ .@"opaque" = .{
+                .name = head.name,
+                .level_params = head.level_params,
+                .type = head.type,
+                .value = head.value.?,
                 .is_unsafe = v.isUnsafe,
                 .all_len = @intCast(v.all.len),
-            });
+            } });
         } else if (line.quot) |v| {
-            try self.addSimpleDecl(.quot, v.name, v.levelParams, v.type, null, .{});
+            const head = try self.declHead(v.name, v.levelParams, v.type, null);
+            try self.decls.append(self.alloc, .{ .quot = .{
+                .name = head.name,
+                .level_params = head.level_params,
+                .type = head.type,
+                .kind = v.kind,
+            } });
         } else if (line.inductive) |v| {
             try self.addInductive(v);
         } else return error.Invalid;
@@ -643,23 +694,24 @@ const Builder = struct {
     fn addInductive(self: *Builder, v: Inductive) Error!void {
         if (v.types.len == 0) return error.Invalid;
 
-        var first_name: ?u32 = null;
+        var first_name: ?*const Name = null;
         for (v.types) |t| {
-            const canon = try self.declareName(try self.nameRef(t.name));
-            if (first_name == null) first_name = canon;
+            const name = try self.nameRef(t.name);
+            try self.declareName(name);
+            if (first_name == null) first_name = name;
             _ = try self.levelParams(t.levelParams);
             _ = try self.exprRef(t.type);
             try self.checkNameRefs(t.all);
             try self.checkNameRefs(t.ctors);
         }
         for (v.ctors) |ct| {
-            _ = try self.declareName(try self.nameRef(ct.name));
+            try self.declareName(try self.nameRef(ct.name));
             _ = try self.levelParams(ct.levelParams);
             _ = try self.exprRef(ct.type);
             _ = try self.nameRef(ct.induct);
         }
         for (v.recs) |r| {
-            _ = try self.declareName(try self.nameRef(r.name));
+            try self.declareName(try self.nameRef(r.name));
             _ = try self.levelParams(r.levelParams);
             _ = try self.exprRef(r.type);
             try self.checkNameRefs(r.all);
@@ -669,15 +721,12 @@ const Builder = struct {
             }
         }
 
-        try self.decls.append(self.alloc, .{
-            .kind = .inductive,
+        try self.decls.append(self.alloc, .{ .inductive = .{
             .name = first_name.?,
-            .aux = .{
-                @intCast(v.types.len),
-                @intCast(v.ctors.len),
-                @intCast(v.recs.len),
-            },
-        });
+            .num_types = @intCast(v.types.len),
+            .num_ctors = @intCast(v.ctors.len),
+            .num_recs = @intCast(v.recs.len),
+        } });
     }
 };
 
@@ -771,24 +820,9 @@ pub fn parse(alloc: Allocator, src: []const u8) Error!Env {
     if (!seen_meta) return error.Unsupported;
 
     return .{
-        .name_kind = b.name_kind.items,
-        .name_pre = b.name_pre.items,
-        .name_canon = b.name_canon.items,
-        .name_str = b.name_str.items,
-        .name_num = b.name_num.items,
-        .level_kind = b.level_kind.items,
-        .level_a = b.level_a.items,
-        .level_b = b.level_b.items,
-        .expr_kind = b.expr_kind.items,
-        .expr_a = b.expr_a.items,
-        .expr_b = b.expr_b.items,
-        .expr_c = b.expr_c.items,
-        .expr_d = b.expr_d.items,
-        .expr_aux = b.expr_aux.items,
-        .expr_data = b.expr_data.items,
-        .expr_pool_off = b.expr_pool_off.items,
-        .expr_pool_len = b.expr_pool_len.items,
-        .pool = b.pool.items,
+        .names = b.names.items,
+        .levels = b.levels.items,
+        .exprs = b.exprs.items,
         .decls = b.decls.items,
         .format_version = format_version,
         .lean_version = lean_version,
@@ -812,8 +846,8 @@ test "parse basicDef" {
         \\
     );
     try std.testing.expectEqual(@as(usize, 1), env.decls.len);
-    try std.testing.expectEqual(@as(usize, 2), env.expr_kind.len);
-    try std.testing.expectEqual(DeclKind.def, env.decls[0].kind);
+    try std.testing.expectEqual(@as(usize, 2), env.exprs.len);
+    try std.testing.expectEqual(DeclKind.def, std.meta.activeTag(env.decls[0]));
 }
 
 test "duplicate index and dangling reference are invalid" {
@@ -867,8 +901,8 @@ test "escaped name strings survive the scratch reset" {
         \\{"in":2,"str":{"pre":0,"str":"plain"}}
         \\
     );
-    try std.testing.expectEqualStrings("a\xc3\xa9", env.name_str[1]);
-    try std.testing.expectEqualStrings("plain", env.name_str[2]);
+    try std.testing.expectEqualStrings("a\xc3\xa9", env.names[1].str.str);
+    try std.testing.expectEqualStrings("plain", env.names[2].str.str);
 }
 
 test "deeply nested hints value declines instead of overflowing" {

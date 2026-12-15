@@ -70,9 +70,9 @@ pub fn main(init: std.process.Init) void {
             .{
                 env.format_version,
                 env.lean_version,
-                env.name_kind.len,
-                env.level_kind.len,
-                env.expr_kind.len,
+                env.names.len,
+                env.levels.len,
+                env.exprs.len,
                 env.decls.len,
                 env.declCount(.axiom),
                 env.declCount(.def),

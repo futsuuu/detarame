@@ -10,50 +10,25 @@
 //! Unsafe / partial declarations are recorded but not checked, and safe
 //! declarations may not reference them.
 //!
-//! Terms are hash-consed DAG nodes in SoA tables, converted from the
-//! export's expression slots. Substitution and shifting are memoized.
-//! A fuel budget and a recursion-depth limit turn non-terminating or
-//! adversarial inputs into declines instead of hangs or stack overflows.
+//! The checker works directly on the export's expression graph by
+//! structural recursion. A fuel budget and a recursion-depth limit turn
+//! non-terminating or adversarial inputs into declines instead of hangs
+//! or stack overflows.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const export_mod = @import("export.zig");
 const Env = export_mod.Env;
 const Error = export_mod.Error;
-
-// -- levels -----------------------------------------------------------------
-
-const LevelKind = enum { zero, succ, max, imax, param };
-const LevelNode = struct {
-    kind: LevelKind,
-    a: u32 = 0,
-    b: u32 = 0,
-    param: u32 = 0, // canonical name id, for .param
-};
-
-// -- terms ------------------------------------------------------------------
-
-const TermKind = enum { bvar, sort, @"const", app, lam, forall_e, let_e };
-const TermNode = struct {
-    kind: TermKind,
-    a: u32 = 0,
-    b: u32 = 0,
-    c: u32 = 0,
-    aux: u64 = 0,
-    // bvar: aux = index
-    // sort: a = level id
-    // const: a = canonical name id, b = level-pool offset,
-    //        c = level-pool length, aux = name slot (for diagnostics)
-    // app: a = fn, b = arg
-    // lam / forall_e: a = domain, b = body, aux = binderInfo
-    // let_e: a = type, b = value, c = body, aux = nondep
-};
+const Name = export_mod.Name;
+const Level = export_mod.Level;
+const Expr = export_mod.Expr;
 
 const DeclInfo = struct {
     kind: export_mod.DeclKind,
-    level_params: []const u32, // canonical name ids
-    type_term: u32,
-    value_term: ?u32,
+    level_params: []const *const Name,
+    type: *const Expr,
+    value: ?*const Expr,
     is_unsafe: bool,
 };
 
@@ -64,43 +39,20 @@ pub const Checker = struct {
     alloc: Allocator,
     env: *const Env,
 
-    levels: std.ArrayList(LevelNode) = .empty,
-    level_intern: std.AutoHashMap(LevelNode, u32),
-    level_slot_memo: std.AutoHashMap(u32, u32),
+    /// Checked declarations by name. Names are interned, so the pointer
+    /// is the identity.
+    decls: std.AutoHashMap(*const Name, DeclInfo),
 
-    terms: std.ArrayList(TermNode) = .empty,
-    term_intern: std.AutoHashMap(TermNode, u32),
-    expr_memo: std.AutoHashMap(u32, u32),
-    level_pool: std.ArrayList(u32) = .empty,
-    level_list_intern: std.StringHashMap(u32),
-
-    decls: std.AutoHashMap(u32, DeclInfo),
-
-    shift_memo: std.AutoHashMap(ShiftKey, u32),
-    subst_memo: std.AutoHashMap(SubstKey, u32),
-    whnf_memo: std.AutoHashMap(u32, u32),
-
-    ctx: std.ArrayList(u32) = .empty, // binder types, innermost last
+    ctx: std.ArrayList(*const Expr) = .empty, // binder types, innermost last
     current_unsafe: bool = false,
     fuel: u64 = fuel_limit,
     depth: usize = 0,
-
-    const ShiftKey = struct { term: u32, delta: u32, cutoff: u32 };
-    const SubstKey = struct { term: u32, index: u32, repl: u32 };
 
     pub fn init(alloc: Allocator, env: *const Env) Checker {
         return .{
             .alloc = alloc,
             .env = env,
-            .level_intern = .init(alloc),
-            .level_slot_memo = .init(alloc),
-            .term_intern = .init(alloc),
-            .expr_memo = .init(alloc),
-            .level_list_intern = .init(alloc),
             .decls = .init(alloc),
-            .shift_memo = .init(alloc),
-            .subst_memo = .init(alloc),
-            .whnf_memo = .init(alloc),
         };
     }
 
@@ -119,135 +71,18 @@ pub const Checker = struct {
         self.depth -= 1;
     }
 
-    // -- interning ---------------------------------------------------------
+    // -- node construction ---------------------------------------------------
 
-    fn internLevel(self: *Checker, node: LevelNode) Error!u32 {
-        const gop = try self.level_intern.getOrPut(node);
-        if (!gop.found_existing) {
-            gop.value_ptr.* = @intCast(self.levels.items.len);
-            try self.levels.append(self.alloc, node);
-        }
-        return gop.value_ptr.*;
+    fn mkLevel(self: *Checker, level: Level) Error!*const Level {
+        const node = try self.alloc.create(Level);
+        node.* = level;
+        return node;
     }
 
-    fn levelZero(self: *Checker) Error!u32 {
-        return self.internLevel(.{ .kind = .zero });
-    }
-
-    fn levelSucc(self: *Checker, a: u32) Error!u32 {
-        return self.internLevel(.{ .kind = .succ, .a = a });
-    }
-
-    fn internTerm(self: *Checker, node: TermNode) Error!u32 {
-        const gop = try self.term_intern.getOrPut(node);
-        if (!gop.found_existing) {
-            gop.value_ptr.* = @intCast(self.terms.items.len);
-            try self.terms.append(self.alloc, node);
-        }
-        return gop.value_ptr.*;
-    }
-
-    fn internLevelList(self: *Checker, list: []const u32) Error!u32 {
-        const bytes = std.mem.sliceAsBytes(list);
-        const gop = try self.level_list_intern.getOrPut(bytes);
-        if (!gop.found_existing) {
-            gop.key_ptr.* = try self.alloc.dupe(u8, bytes);
-            gop.value_ptr.* = @intCast(self.level_pool.items.len);
-            try self.level_pool.appendSlice(self.alloc, list);
-        }
-        return gop.value_ptr.*;
-    }
-
-    // -- conversion from export tables ---------------------------------------
-
-    fn convertLevel(self: *Checker, slot: u32) Error!u32 {
-        if (self.level_slot_memo.get(slot)) |id| return id;
-        try self.enter();
-        defer self.leave();
-        const env = self.env;
-        const id = switch (env.level_kind[slot]) {
-            .zero => try self.levelZero(),
-            .succ => try self.levelSucc(try self.convertLevel(env.level_a[slot])),
-            .max => try self.internLevel(.{
-                .kind = .max,
-                .a = try self.convertLevel(env.level_a[slot]),
-                .b = try self.convertLevel(env.level_b[slot]),
-            }),
-            .imax => try self.internLevel(.{
-                .kind = .imax,
-                .a = try self.convertLevel(env.level_a[slot]),
-                .b = try self.convertLevel(env.level_b[slot]),
-            }),
-            .param => try self.internLevel(.{
-                .kind = .param,
-                .param = env.name_canon[env.level_a[slot]],
-            }),
-        };
-        try self.level_slot_memo.put(slot, id);
-        return id;
-    }
-
-    fn convertExpr(self: *Checker, slot: u32) Error!u32 {
-        if (self.expr_memo.get(slot)) |id| return id;
-        try self.enter();
-        defer self.leave();
-        const env = self.env;
-        const a = env.expr_a[slot];
-        const b = env.expr_b[slot];
-        const c = env.expr_c[slot];
-        const id = switch (env.expr_kind[slot]) {
-            .bvar => try self.internTerm(.{
-                .kind = .bvar,
-                .aux = env.expr_aux[slot],
-            }),
-            .sort => try self.internTerm(.{
-                .kind = .sort,
-                .a = try self.convertLevel(a),
-            }),
-            .@"const" => blk: {
-                const off = env.expr_pool_off[slot];
-                const len = env.expr_pool_len[slot];
-                const us = try self.alloc.alloc(u32, len);
-                for (env.pool[off .. off + len], us) |lvl_slot, *out| {
-                    out.* = try self.convertLevel(lvl_slot);
-                }
-                break :blk try self.internTerm(.{
-                    .kind = .@"const",
-                    .a = env.name_canon[a],
-                    .b = try self.internLevelList(us),
-                    .c = len,
-                    .aux = a,
-                });
-            },
-            .app => try self.internTerm(.{
-                .kind = .app,
-                .a = try self.convertExpr(a),
-                .b = try self.convertExpr(b),
-            }),
-            .lam => try self.internTerm(.{
-                .kind = .lam,
-                .a = try self.convertExpr(b),
-                .b = try self.convertExpr(c),
-                .aux = env.expr_aux[slot],
-            }),
-            .forall_e => try self.internTerm(.{
-                .kind = .forall_e,
-                .a = try self.convertExpr(b),
-                .b = try self.convertExpr(c),
-                .aux = env.expr_aux[slot],
-            }),
-            .let_e => try self.internTerm(.{
-                .kind = .let_e,
-                .a = try self.convertExpr(b),
-                .b = try self.convertExpr(c),
-                .c = try self.convertExpr(env.expr_d[slot]),
-                .aux = env.expr_aux[slot],
-            }),
-            .mdata => try self.convertExpr(a),
-            .proj, .nat_val, .str_val => return error.Unsupported,
-        };
-        try self.expr_memo.put(slot, id);
-        return id;
+    fn mkExpr(self: *Checker, expr: Expr) Error!*const Expr {
+        const node = try self.alloc.create(Expr);
+        node.* = expr;
+        return node;
     }
 
     // -- level equality -------------------------------------------------------
@@ -258,93 +93,103 @@ pub const Checker = struct {
     // level flattens to a max of atoms `param + offset` and constants,
     // and such max-affine functions compare atom by atom.
 
-    const Atom = struct { param: ?u32, offset: u32 };
+    const Atom = struct { param: ?*const Name, offset: u32 };
 
     fn collectParams(
         self: *Checker,
-        level: u32,
-        out: *std.ArrayList(u32),
+        level: *const Level,
+        out: *std.ArrayList(*const Name),
     ) Error!void {
         try self.enter();
         defer self.leave();
-        const node = self.levels.items[level];
-        switch (node.kind) {
+        switch (level.*) {
             .zero => {},
-            .succ => try self.collectParams(node.a, out),
-            .max, .imax => {
-                try self.collectParams(node.a, out);
-                try self.collectParams(node.b, out);
+            .succ => |inner| try self.collectParams(inner, out),
+            .max, .imax => |both| {
+                try self.collectParams(both.lhs, out);
+                try self.collectParams(both.rhs, out);
             },
-            .param => {
+            .param => |name| {
                 for (out.items) |p| {
-                    if (p == node.param) return;
+                    if (p == name) return;
                 }
-                try out.append(self.alloc, node.param);
+                try out.append(self.alloc, name);
             },
         }
     }
 
-    fn levelIsZero(self: *Checker, level: u32, zero_set: []const u32) Error!bool {
+    fn levelIsZero(
+        self: *Checker,
+        level: *const Level,
+        zero_set: []const *const Name,
+    ) Error!bool {
         try self.enter();
         defer self.leave();
-        const node = self.levels.items[level];
-        return switch (node.kind) {
+        return switch (level.*) {
             .zero => true,
             .succ => false,
-            .param => std.mem.indexOfScalar(u32, zero_set, node.param) != null,
-            .max => try self.levelIsZero(node.a, zero_set) and
-                try self.levelIsZero(node.b, zero_set),
-            .imax => try self.levelIsZero(node.b, zero_set),
+            .param => |name| containsName(zero_set, name),
+            .max => |both| try self.levelIsZero(both.lhs, zero_set) and
+                try self.levelIsZero(both.rhs, zero_set),
+            .imax => |both| try self.levelIsZero(both.rhs, zero_set),
         };
     }
 
     fn flattenLevel(
         self: *Checker,
-        level: u32,
-        zero_set: []const u32,
+        level: *const Level,
+        zero_set: []const *const Name,
         offset: u32,
         out: *std.ArrayList(Atom),
     ) Error!void {
         try self.enter();
         defer self.leave();
-        const node = self.levels.items[level];
-        switch (node.kind) {
+        switch (level.*) {
             .zero => try out.append(self.alloc, .{ .param = null, .offset = offset }),
-            .succ => try self.flattenLevel(node.a, zero_set, offset + 1, out),
-            .param => try out.append(self.alloc, .{
-                .param = node.param,
+            .succ => |inner| try self.flattenLevel(inner, zero_set, offset + 1, out),
+            .param => |name| try out.append(self.alloc, .{
+                .param = name,
                 .offset = offset,
             }),
-            .max => {
-                try self.flattenLevel(node.a, zero_set, offset, out);
-                try self.flattenLevel(node.b, zero_set, offset, out);
+            .max => |both| {
+                try self.flattenLevel(both.lhs, zero_set, offset, out);
+                try self.flattenLevel(both.rhs, zero_set, offset, out);
             },
-            .imax => {
-                if (try self.levelIsZero(node.b, zero_set)) {
+            .imax => |both| {
+                if (try self.levelIsZero(both.rhs, zero_set)) {
                     try out.append(self.alloc, .{ .param = null, .offset = offset });
                 } else {
-                    try self.flattenLevel(node.a, zero_set, offset, out);
-                    try self.flattenLevel(node.b, zero_set, offset, out);
+                    try self.flattenLevel(both.lhs, zero_set, offset, out);
+                    try self.flattenLevel(both.rhs, zero_set, offset, out);
                 }
             },
         }
     }
 
-    fn atomsLeq(f: []const Atom, g: []const Atom, zero_set: []const u32) bool {
+    fn containsName(names: []const *const Name, name: *const Name) bool {
+        for (names) |n| {
+            if (n == name) return true;
+        }
+        return false;
+    }
+
+    fn atomsLeq(
+        f: []const Atom,
+        g: []const Atom,
+        zero_set: []const *const Name,
+    ) bool {
         // Minimum possible value of g (max of its atoms' minima).
         var g_min: u32 = 0;
         for (g) |atom| {
             const m = if (atom.param) |p|
-                atom.offset + @intFromBool(
-                    std.mem.indexOfScalar(u32, zero_set, p) == null,
-                )
+                atom.offset + @intFromBool(!containsName(zero_set, p))
             else
                 atom.offset;
             g_min = @max(g_min, m);
         }
         for (f) |atom| {
             if (atom.param) |p| {
-                if (std.mem.indexOfScalar(u32, zero_set, p) == null) {
+                if (!containsName(zero_set, p)) {
                     // Unbounded in p: needs a dominating p-atom in g.
                     var dominated = false;
                     for (g) |other| {
@@ -360,17 +205,17 @@ pub const Checker = struct {
         return true;
     }
 
-    fn levelDefEq(self: *Checker, x: u32, y: u32) Error!bool {
+    fn levelDefEq(self: *Checker, x: *const Level, y: *const Level) Error!bool {
         if (x == y) return true;
         try self.burn();
-        var params: std.ArrayList(u32) = .empty;
+        var params: std.ArrayList(*const Name) = .empty;
         try self.collectParams(x, &params);
         try self.collectParams(y, &params);
         if (params.items.len > 12) return error.Unsupported;
 
         const subsets = @as(usize, 1) << @intCast(params.items.len);
         for (0..subsets) |mask| {
-            var zero_set: std.ArrayList(u32) = .empty;
+            var zero_set: std.ArrayList(*const Name) = .empty;
             for (params.items, 0..) |p, i| {
                 if (mask & (@as(usize, 1) << @intCast(i)) != 0)
                     try zero_set.append(self.alloc, p);
@@ -387,29 +232,28 @@ pub const Checker = struct {
 
     fn substLevel(
         self: *Checker,
-        level: u32,
-        params: []const u32,
-        args: []const u32,
-    ) Error!u32 {
+        level: *const Level,
+        params: []const *const Name,
+        args: []const *const Level,
+    ) Error!*const Level {
         try self.enter();
         defer self.leave();
-        const node = self.levels.items[level];
-        return switch (node.kind) {
+        return switch (level.*) {
             .zero => level,
-            .succ => try self.levelSucc(try self.substLevel(node.a, params, args)),
-            .max => try self.internLevel(.{
-                .kind = .max,
-                .a = try self.substLevel(node.a, params, args),
-                .b = try self.substLevel(node.b, params, args),
+            .succ => |inner| try self.mkLevel(.{
+                .succ = try self.substLevel(inner, params, args),
             }),
-            .imax => try self.internLevel(.{
-                .kind = .imax,
-                .a = try self.substLevel(node.a, params, args),
-                .b = try self.substLevel(node.b, params, args),
-            }),
-            .param => blk: {
+            .max => |both| try self.mkLevel(.{ .max = .{
+                .lhs = try self.substLevel(both.lhs, params, args),
+                .rhs = try self.substLevel(both.rhs, params, args),
+            } }),
+            .imax => |both| try self.mkLevel(.{ .imax = .{
+                .lhs = try self.substLevel(both.lhs, params, args),
+                .rhs = try self.substLevel(both.rhs, params, args),
+            } }),
+            .param => |name| blk: {
                 for (params, args) |p, arg| {
-                    if (p == node.param) break :blk arg;
+                    if (p == name) break :blk arg;
                 }
                 break :blk level;
             },
@@ -417,179 +261,209 @@ pub const Checker = struct {
     }
 
     /// Instantiate a declaration's type/value with universe arguments.
-    fn substLevelsInTerm(
+    fn substLevelsInExpr(
         self: *Checker,
-        term: u32,
-        params: []const u32,
-        args: []const u32,
-    ) Error!u32 {
-        if (params.len == 0) return term;
+        expr: *const Expr,
+        params: []const *const Name,
+        args: []const *const Level,
+    ) Error!*const Expr {
+        if (params.len == 0) return expr;
         try self.enter();
         defer self.leave();
-        const node = self.terms.items[term];
-        return switch (node.kind) {
-            .bvar => term,
-            .sort => try self.internTerm(.{
-                .kind = .sort,
-                .a = try self.substLevel(node.a, params, args),
+        return switch (expr.*) {
+            .bvar => expr,
+            .sort => |level| try self.mkExpr(.{
+                .sort = try self.substLevel(level, params, args),
             }),
-            .@"const" => blk: {
-                const us = self.level_pool.items[node.b .. node.b + node.c];
-                const new_us = try self.alloc.alloc(u32, us.len);
-                for (us, new_us) |u, *out| {
-                    out.* = try self.substLevel(u, params, args);
+            .@"const" => |c| blk: {
+                const levels = try self.alloc.alloc(*const Level, c.levels.len);
+                for (c.levels, levels) |level, *out| {
+                    out.* = try self.substLevel(level, params, args);
                 }
-                break :blk try self.internTerm(.{
-                    .kind = .@"const",
-                    .a = node.a,
-                    .b = try self.internLevelList(new_us),
-                    .c = node.c,
-                    .aux = node.aux,
-                });
+                break :blk try self.mkExpr(.{ .@"const" = .{
+                    .name = c.name,
+                    .levels = levels,
+                } });
             },
-            .app => try self.internTerm(.{
-                .kind = .app,
-                .a = try self.substLevelsInTerm(node.a, params, args),
-                .b = try self.substLevelsInTerm(node.b, params, args),
+            .app => |app| try self.mkExpr(.{ .app = .{
+                .@"fn" = try self.substLevelsInExpr(app.@"fn", params, args),
+                .arg = try self.substLevelsInExpr(app.arg, params, args),
+            } }),
+            .lam => |binder| try self.mkExpr(.{
+                .lam = try self.substLevelsInBinder(binder, params, args),
             }),
-            .lam, .forall_e => try self.internTerm(.{
-                .kind = node.kind,
-                .a = try self.substLevelsInTerm(node.a, params, args),
-                .b = try self.substLevelsInTerm(node.b, params, args),
-                .aux = node.aux,
+            .forall_e => |binder| try self.mkExpr(.{
+                .forall_e = try self.substLevelsInBinder(binder, params, args),
             }),
-            .let_e => try self.internTerm(.{
-                .kind = .let_e,
-                .a = try self.substLevelsInTerm(node.a, params, args),
-                .b = try self.substLevelsInTerm(node.b, params, args),
-                .c = try self.substLevelsInTerm(node.c, params, args),
-                .aux = node.aux,
-            }),
+            .let_e => |let_e| try self.mkExpr(.{ .let_e = .{
+                .name = let_e.name,
+                .type = try self.substLevelsInExpr(let_e.type, params, args),
+                .value = try self.substLevelsInExpr(let_e.value, params, args),
+                .body = try self.substLevelsInExpr(let_e.body, params, args),
+                .nondep = let_e.nondep,
+            } }),
+            .proj, .nat_val, .str_val => return error.Unsupported,
+        };
+    }
+
+    fn substLevelsInBinder(
+        self: *Checker,
+        binder: export_mod.Binder,
+        params: []const *const Name,
+        args: []const *const Level,
+    ) Error!export_mod.Binder {
+        return .{
+            .name = binder.name,
+            .type = try self.substLevelsInExpr(binder.type, params, args),
+            .body = try self.substLevelsInExpr(binder.body, params, args),
+            .binder_info = binder.binder_info,
         };
     }
 
     // -- shifting and substitution ---------------------------------------------
 
-    fn shift(self: *Checker, term: u32, delta: u32, cutoff: u32) Error!u32 {
-        if (delta == 0) return term;
-        const key = ShiftKey{ .term = term, .delta = delta, .cutoff = cutoff };
-        if (self.shift_memo.get(key)) |id| return id;
+    fn shift(
+        self: *Checker,
+        expr: *const Expr,
+        delta: u32,
+        cutoff: u32,
+    ) Error!*const Expr {
+        if (delta == 0) return expr;
         try self.enter();
         defer self.leave();
-        const node = self.terms.items[term];
-        const id = switch (node.kind) {
-            .bvar => if (node.aux >= cutoff)
-                try self.internTerm(.{ .kind = .bvar, .aux = node.aux + delta })
+        return switch (expr.*) {
+            .bvar => |index| if (index >= cutoff)
+                try self.mkExpr(.{ .bvar = index + delta })
             else
-                term,
-            .sort, .@"const" => term,
-            .app => try self.internTerm(.{
-                .kind = .app,
-                .a = try self.shift(node.a, delta, cutoff),
-                .b = try self.shift(node.b, delta, cutoff),
+                expr,
+            .sort, .@"const" => expr,
+            .app => |app| try self.mkExpr(.{ .app = .{
+                .@"fn" = try self.shift(app.@"fn", delta, cutoff),
+                .arg = try self.shift(app.arg, delta, cutoff),
+            } }),
+            .lam => |binder| try self.mkExpr(.{
+                .lam = try self.shiftBinder(binder, delta, cutoff),
             }),
-            .lam, .forall_e => try self.internTerm(.{
-                .kind = node.kind,
-                .a = try self.shift(node.a, delta, cutoff),
-                .b = try self.shift(node.b, delta, cutoff + 1),
-                .aux = node.aux,
+            .forall_e => |binder| try self.mkExpr(.{
+                .forall_e = try self.shiftBinder(binder, delta, cutoff),
             }),
-            .let_e => try self.internTerm(.{
-                .kind = .let_e,
-                .a = try self.shift(node.a, delta, cutoff),
-                .b = try self.shift(node.b, delta, cutoff),
-                .c = try self.shift(node.c, delta, cutoff + 1),
-                .aux = node.aux,
-            }),
+            .let_e => |let_e| try self.mkExpr(.{ .let_e = .{
+                .name = let_e.name,
+                .type = try self.shift(let_e.type, delta, cutoff),
+                .value = try self.shift(let_e.value, delta, cutoff),
+                .body = try self.shift(let_e.body, delta, cutoff + 1),
+                .nondep = let_e.nondep,
+            } }),
+            .proj, .nat_val, .str_val => return error.Unsupported,
         };
-        try self.shift_memo.put(key, id);
-        return id;
+    }
+
+    fn shiftBinder(
+        self: *Checker,
+        binder: export_mod.Binder,
+        delta: u32,
+        cutoff: u32,
+    ) Error!export_mod.Binder {
+        return .{
+            .name = binder.name,
+            .type = try self.shift(binder.type, delta, cutoff),
+            .body = try self.shift(binder.body, delta, cutoff + 1),
+            .binder_info = binder.binder_info,
+        };
     }
 
     /// Replace bvar `index` by `repl` (shifted appropriately), decrement
     /// higher bvars. `repl` is given in the context outside the binder.
-    fn subst(self: *Checker, term: u32, index: u32, repl: u32) Error!u32 {
-        const key = SubstKey{ .term = term, .index = index, .repl = repl };
-        if (self.subst_memo.get(key)) |id| return id;
+    fn subst(
+        self: *Checker,
+        expr: *const Expr,
+        index: u32,
+        repl: *const Expr,
+    ) Error!*const Expr {
         try self.enter();
         defer self.leave();
-        const node = self.terms.items[term];
-        const id = switch (node.kind) {
-            .bvar => if (node.aux == index)
+        return switch (expr.*) {
+            .bvar => |i| if (i == index)
                 try self.shift(repl, index, 0)
-            else if (node.aux > index)
-                try self.internTerm(.{ .kind = .bvar, .aux = node.aux - 1 })
+            else if (i > index)
+                try self.mkExpr(.{ .bvar = i - 1 })
             else
-                term,
-            .sort, .@"const" => term,
-            .app => try self.internTerm(.{
-                .kind = .app,
-                .a = try self.subst(node.a, index, repl),
-                .b = try self.subst(node.b, index, repl),
+                expr,
+            .sort, .@"const" => expr,
+            .app => |app| try self.mkExpr(.{ .app = .{
+                .@"fn" = try self.subst(app.@"fn", index, repl),
+                .arg = try self.subst(app.arg, index, repl),
+            } }),
+            .lam => |binder| try self.mkExpr(.{
+                .lam = try self.substBinder(binder, index, repl),
             }),
-            .lam, .forall_e => try self.internTerm(.{
-                .kind = node.kind,
-                .a = try self.subst(node.a, index, repl),
-                .b = try self.subst(node.b, index + 1, repl),
-                .aux = node.aux,
+            .forall_e => |binder| try self.mkExpr(.{
+                .forall_e = try self.substBinder(binder, index, repl),
             }),
-            .let_e => try self.internTerm(.{
-                .kind = .let_e,
-                .a = try self.subst(node.a, index, repl),
-                .b = try self.subst(node.b, index, repl),
-                .c = try self.subst(node.c, index + 1, repl),
-                .aux = node.aux,
-            }),
+            .let_e => |let_e| try self.mkExpr(.{ .let_e = .{
+                .name = let_e.name,
+                .type = try self.subst(let_e.type, index, repl),
+                .value = try self.subst(let_e.value, index, repl),
+                .body = try self.subst(let_e.body, index + 1, repl),
+                .nondep = let_e.nondep,
+            } }),
+            .proj, .nat_val, .str_val => return error.Unsupported,
         };
-        try self.subst_memo.put(key, id);
-        return id;
+    }
+
+    fn substBinder(
+        self: *Checker,
+        binder: export_mod.Binder,
+        index: u32,
+        repl: *const Expr,
+    ) Error!export_mod.Binder {
+        return .{
+            .name = binder.name,
+            .type = try self.subst(binder.type, index, repl),
+            .body = try self.subst(binder.body, index + 1, repl),
+            .binder_info = binder.binder_info,
+        };
     }
 
     // -- weak head normalization ------------------------------------------------
 
-    fn whnf(self: *Checker, term: u32) Error!u32 {
-        if (self.whnf_memo.get(term)) |id| return id;
+    fn whnf(self: *Checker, expr: *const Expr) Error!*const Expr {
         try self.enter();
         defer self.leave();
-        const node = self.terms.items[term];
-        const result = switch (node.kind) {
-            .app => blk: {
-                const f = try self.whnf(node.a);
-                const f_node = self.terms.items[f];
-                if (f_node.kind == .lam) {
-                    break :blk try self.whnf(try self.subst(f_node.b, 0, node.b));
+        return switch (expr.*) {
+            .app => |app| blk: {
+                const f = try self.whnf(app.@"fn");
+                if (f.* == .lam) {
+                    break :blk try self.whnf(try self.subst(f.lam.body, 0, app.arg));
                 }
-                break :blk if (f == node.a)
-                    term
+                break :blk if (f == app.@"fn")
+                    expr
                 else
-                    try self.internTerm(.{ .kind = .app, .a = f, .b = node.b });
+                    try self.mkExpr(.{ .app = .{ .@"fn" = f, .arg = app.arg } });
             },
-            .let_e => if (node.aux == 0)
-                try self.whnf(try self.subst(node.c, 0, node.b))
+            .let_e => |let_e| if (!let_e.nondep)
+                try self.whnf(try self.subst(let_e.body, 0, let_e.value))
             else
-                term,
-            .@"const" => blk: {
-                const info = self.decls.get(node.a) orelse break :blk term;
-                if (info.kind != .def) break :blk term;
-                const value = info.value_term orelse break :blk term;
-                const us = self.level_pool.items[node.b .. node.b + node.c];
-                if (us.len != info.level_params.len) break :blk term;
-                const inst = try self.substLevelsInTerm(
+                expr,
+            .@"const" => |c| blk: {
+                const info = self.decls.get(c.name) orelse break :blk expr;
+                if (info.kind != .def) break :blk expr;
+                const value = info.value orelse break :blk expr;
+                if (c.levels.len != info.level_params.len) break :blk expr;
+                const inst = try self.substLevelsInExpr(
                     value,
                     info.level_params,
-                    us,
+                    c.levels,
                 );
                 break :blk try self.whnf(inst);
             },
-            else => term,
+            else => expr,
         };
-        try self.whnf_memo.put(term, result);
-        return result;
     }
 
     // -- definitional equality ----------------------------------------------------
 
-    fn defEq(self: *Checker, x: u32, y: u32) Error!bool {
+    fn defEq(self: *Checker, x: *const Expr, y: *const Expr) Error!bool {
         if (x == y) return true;
         try self.enter();
         defer self.leave();
@@ -600,33 +474,33 @@ pub const Checker = struct {
         if (try self.defEqWhnf(wx, wy)) return true;
 
         // Eta for functions.
-        const nx = self.terms.items[wx];
-        const ny = self.terms.items[wy];
-        if (nx.kind == .lam and ny.kind != .lam) {
-            if (try self.defEqEta(nx, wy)) return true;
+        if (wx.* == .lam and wy.* != .lam) {
+            if (try self.defEqEta(wx.lam, wy)) return true;
         }
-        if (ny.kind == .lam and nx.kind != .lam) {
-            if (try self.defEqEta(ny, wx)) return true;
+        if (wy.* == .lam and wx.* != .lam) {
+            if (try self.defEqEta(wy.lam, wx)) return true;
         }
 
         // Proof irrelevance.
         return self.defEqProofIrrel(x, y);
     }
 
-    fn defEqEta(self: *Checker, lam: TermNode, other: u32) Error!bool {
+    fn defEqEta(
+        self: *Checker,
+        lam: export_mod.Binder,
+        other: *const Expr,
+    ) Error!bool {
         const shifted = try self.shift(other, 1, 0);
-        const bvar0 = try self.internTerm(.{ .kind = .bvar, .aux = 0 });
-        const applied = try self.internTerm(.{
-            .kind = .app,
-            .a = shifted,
-            .b = bvar0,
+        const bvar0 = try self.mkExpr(.{ .bvar = 0 });
+        const applied = try self.mkExpr(.{
+            .app = .{ .@"fn" = shifted, .arg = bvar0 },
         });
-        try self.ctx.append(self.alloc, lam.a);
+        try self.ctx.append(self.alloc, lam.type);
         defer _ = self.ctx.pop();
-        return self.defEq(lam.b, applied);
+        return self.defEq(lam.body, applied);
     }
 
-    fn defEqProofIrrel(self: *Checker, x: u32, y: u32) Error!bool {
+    fn defEqProofIrrel(self: *Checker, x: *const Expr, y: *const Expr) Error!bool {
         const tx = self.infer(x) catch |err| switch (err) {
             error.Invalid => return false,
             else => return err,
@@ -635,9 +509,9 @@ pub const Checker = struct {
             error.Invalid => return false,
             else => return err,
         };
-        const s_node = self.terms.items[try self.whnf(sort_of_tx)];
-        if (s_node.kind != .sort) return false;
-        if (!try self.levelDefEq(s_node.a, try self.levelZero())) return false;
+        const s = try self.whnf(sort_of_tx);
+        if (s.* != .sort) return false;
+        if (!try self.levelDefEq(s.sort, &export_mod.zero_level)) return false;
         const ty = self.infer(y) catch |err| switch (err) {
             error.Invalid => return false,
             else => return err,
@@ -645,201 +519,227 @@ pub const Checker = struct {
         return self.defEq(tx, ty);
     }
 
-    fn defEqWhnf(self: *Checker, x: u32, y: u32) Error!bool {
-        const nx = self.terms.items[x];
-        const ny = self.terms.items[y];
-        if (nx.kind != ny.kind) return false;
-        return switch (nx.kind) {
-            .bvar => nx.aux == ny.aux,
-            .sort => try self.levelDefEq(nx.a, ny.a),
-            .@"const" => blk: {
-                if (nx.a != ny.a or nx.c != ny.c) break :blk false;
-                const us_x = self.level_pool.items[nx.b .. nx.b + nx.c];
-                const us_y = self.level_pool.items[ny.b .. ny.b + ny.c];
-                for (us_x, us_y) |lx, ly| {
+    fn defEqWhnf(self: *Checker, x: *const Expr, y: *const Expr) Error!bool {
+        if (std.meta.activeTag(x.*) != std.meta.activeTag(y.*)) return false;
+        return switch (x.*) {
+            .bvar => |index| index == y.bvar,
+            .sort => |level| try self.levelDefEq(level, y.sort),
+            .@"const" => |c| blk: {
+                if (c.name != y.@"const".name) break :blk false;
+                if (c.levels.len != y.@"const".levels.len) break :blk false;
+                for (c.levels, y.@"const".levels) |lx, ly| {
                     if (!try self.levelDefEq(lx, ly)) break :blk false;
                 }
                 break :blk true;
             },
-            .app => try self.defEq(nx.a, ny.a) and
-                try self.defEq(nx.b, ny.b),
-            .lam, .forall_e => blk: {
-                if (!try self.defEq(nx.a, ny.a)) break :blk false;
-                try self.ctx.append(self.alloc, nx.a);
+            .app => |app| try self.defEq(app.@"fn", y.app.@"fn") and
+                try self.defEq(app.arg, y.app.arg),
+            .lam => |binder| try self.defEqBinder(binder, y.lam),
+            .forall_e => |binder| try self.defEqBinder(binder, y.forall_e),
+            .let_e => |let_e| blk: {
+                if (let_e.nondep != y.let_e.nondep) break :blk false;
+                if (!try self.defEq(let_e.type, y.let_e.type)) break :blk false;
+                if (!try self.defEq(let_e.value, y.let_e.value)) break :blk false;
+                try self.ctx.append(self.alloc, let_e.type);
                 defer _ = self.ctx.pop();
-                break :blk try self.defEq(nx.b, ny.b);
+                break :blk try self.defEq(let_e.body, y.let_e.body);
             },
-            .let_e => blk: {
-                if (nx.aux != ny.aux) break :blk false;
-                if (!try self.defEq(nx.a, ny.a)) break :blk false;
-                if (!try self.defEq(nx.b, ny.b)) break :blk false;
-                try self.ctx.append(self.alloc, nx.a);
-                defer _ = self.ctx.pop();
-                break :blk try self.defEq(nx.c, ny.c);
-            },
+            // Unreachable in checked declarations (see checkSupported),
+            // but decline rather than guess if one slips through.
+            .proj, .nat_val, .str_val => return error.Unsupported,
         };
+    }
+
+    fn defEqBinder(
+        self: *Checker,
+        x: export_mod.Binder,
+        y: export_mod.Binder,
+    ) Error!bool {
+        if (!try self.defEq(x.type, y.type)) return false;
+        try self.ctx.append(self.alloc, x.type);
+        defer _ = self.ctx.pop();
+        return self.defEq(x.body, y.body);
     }
 
     // -- type inference -----------------------------------------------------------
 
-    fn nameIs(self: *Checker, slot: u32, parts: []const []const u8) bool {
-        var cur = slot;
+    fn nameIs(name: *const Name, parts: []const []const u8) bool {
+        var cur = name;
         var i = parts.len;
         while (i > 0) {
             i -= 1;
-            if (self.env.name_kind[cur] != .str) return false;
-            if (!std.mem.eql(u8, self.env.name_str[cur], parts[i]))
-                return false;
-            cur = self.env.name_pre[cur];
+            if (cur.* != .str) return false;
+            if (!std.mem.eql(u8, cur.str.str, parts[i])) return false;
+            cur = cur.str.pre;
         }
-        return self.env.name_kind[cur] == .anonymous;
+        return cur.* == .anonymous;
     }
 
-    fn infer(self: *Checker, term: u32) Error!u32 {
+    fn infer(self: *Checker, expr: *const Expr) Error!*const Expr {
         try self.enter();
         defer self.leave();
-        const node = self.terms.items[term];
-        return switch (node.kind) {
-            .bvar => blk: {
-                if (node.aux >= self.ctx.items.len) return error.Invalid;
-                const ty = self.ctx.items[self.ctx.items.len - 1 - @as(usize, @intCast(node.aux))];
-                break :blk try self.shift(ty, @intCast(node.aux + 1), 0);
+        return switch (expr.*) {
+            .bvar => |index| blk: {
+                if (index >= self.ctx.items.len) return error.Invalid;
+                const ty = self.ctx.items[self.ctx.items.len - 1 - @as(usize, @intCast(index))];
+                break :blk try self.shift(ty, @intCast(index + 1), 0);
             },
-            .sort => try self.internTerm(.{
-                .kind = .sort,
-                .a = try self.levelSucc(node.a),
+            .sort => |level| try self.mkExpr(.{
+                .sort = try self.mkLevel(.{ .succ = level }),
             }),
-            .@"const" => blk: {
+            .@"const" => |c| blk: {
                 // native_decide support is declined, as in the Arena's
                 // own example of a legitimate decline.
-                if (self.nameIs(@intCast(node.aux), &.{ "Lean", "trustCompiler" }) or
-                    self.nameIs(@intCast(node.aux), &.{ "Lean", "ofReduceBool" }))
+                if (nameIs(c.name, &.{ "Lean", "trustCompiler" }) or
+                    nameIs(c.name, &.{ "Lean", "ofReduceBool" }))
                     return error.Unsupported;
-                const info = self.decls.get(node.a) orelse
+                const info = self.decls.get(c.name) orelse
                     return error.Invalid;
                 if (info.is_unsafe and !self.current_unsafe)
                     return error.Invalid;
-                const us = self.level_pool.items[node.b .. node.b + node.c];
-                if (us.len != info.level_params.len) return error.Invalid;
-                break :blk try self.substLevelsInTerm(
-                    info.type_term,
+                if (c.levels.len != info.level_params.len)
+                    return error.Invalid;
+                break :blk try self.substLevelsInExpr(
+                    info.type,
                     info.level_params,
-                    us,
+                    c.levels,
                 );
             },
-            .app => blk: {
-                const f_ty = try self.whnf(try self.infer(node.a));
-                const f_node = self.terms.items[f_ty];
-                if (f_node.kind != .forall_e) return error.Invalid;
-                try self.check(node.b, f_node.a);
-                break :blk try self.subst(f_node.b, 0, node.b);
+            .app => |app| blk: {
+                const f_ty = try self.whnf(try self.infer(app.@"fn"));
+                if (f_ty.* != .forall_e) return error.Invalid;
+                try self.check(app.arg, f_ty.forall_e.type);
+                break :blk try self.subst(f_ty.forall_e.body, 0, app.arg);
             },
-            .lam => blk: {
-                try self.checkIsSort(node.a);
-                try self.ctx.append(self.alloc, node.a);
+            .lam => |binder| blk: {
+                try self.checkIsSort(binder.type);
+                try self.ctx.append(self.alloc, binder.type);
                 defer _ = self.ctx.pop();
-                const body_ty = try self.infer(node.b);
-                break :blk try self.internTerm(.{
-                    .kind = .forall_e,
-                    .a = node.a,
-                    .b = body_ty,
-                    .aux = node.aux,
-                });
+                const body_ty = try self.infer(binder.body);
+                break :blk try self.mkExpr(.{ .forall_e = .{
+                    .name = binder.name,
+                    .type = binder.type,
+                    .body = body_ty,
+                    .binder_info = binder.binder_info,
+                } });
             },
-            .forall_e => blk: {
-                const dom_sort = try self.inferSort(node.a);
-                try self.ctx.append(self.alloc, node.a);
+            .forall_e => |binder| blk: {
+                const dom_sort = try self.inferSort(binder.type);
+                try self.ctx.append(self.alloc, binder.type);
                 defer _ = self.ctx.pop();
-                const body_sort = try self.inferSort(node.b);
-                break :blk try self.internTerm(.{
-                    .kind = .sort,
-                    .a = try self.internLevel(.{
-                        .kind = .imax,
-                        .a = dom_sort,
-                        .b = body_sort,
-                    }),
-                });
+                const body_sort = try self.inferSort(binder.body);
+                break :blk try self.mkExpr(.{ .sort = try self.mkLevel(.{
+                    .imax = .{ .lhs = dom_sort, .rhs = body_sort },
+                }) });
             },
-            .let_e => blk: {
-                try self.checkIsSort(node.a);
-                try self.check(node.b, node.a);
-                try self.ctx.append(self.alloc, node.a);
+            .let_e => |let_e| blk: {
+                try self.checkIsSort(let_e.type);
+                try self.check(let_e.value, let_e.type);
+                try self.ctx.append(self.alloc, let_e.type);
                 defer _ = self.ctx.pop();
-                const body_ty = try self.infer(node.c);
-                break :blk try self.subst(body_ty, 0, node.b);
+                const body_ty = try self.infer(let_e.body);
+                break :blk try self.subst(body_ty, 0, let_e.value);
             },
+            .proj, .nat_val, .str_val => return error.Unsupported,
         };
     }
 
-    fn inferSort(self: *Checker, term: u32) Error!u32 {
-        const ty = try self.whnf(try self.infer(term));
-        const node = self.terms.items[ty];
-        if (node.kind != .sort) return error.Invalid;
-        return node.a;
+    fn inferSort(self: *Checker, expr: *const Expr) Error!*const Level {
+        const ty = try self.whnf(try self.infer(expr));
+        if (ty.* != .sort) return error.Invalid;
+        return ty.sort;
     }
 
-    fn checkIsSort(self: *Checker, term: u32) Error!void {
-        _ = try self.inferSort(term);
+    fn checkIsSort(self: *Checker, expr: *const Expr) Error!void {
+        _ = try self.inferSort(expr);
     }
 
-    fn check(self: *Checker, term: u32, expected: u32) Error!void {
-        const actual = try self.infer(term);
+    fn check(self: *Checker, expr: *const Expr, expected: *const Expr) Error!void {
+        const actual = try self.infer(expr);
         if (!try self.defEq(actual, expected)) return error.Invalid;
     }
 
     // -- declaration checking -------------------------------------------------------
 
-    fn collectTermLevelParams(
+    /// Decline expressions outside the supported fragment, wherever they
+    /// occur in a declaration's type or (checked) value, even under
+    /// binders inference might never reach. The visited set keeps shared
+    /// subexpressions from being walked repeatedly.
+    fn checkSupported(
         self: *Checker,
-        term: u32,
-        visited: *std.AutoHashMap(u32, void),
-        out: *std.ArrayList(u32),
+        expr: *const Expr,
+        visited: *std.AutoHashMap(*const Expr, void),
     ) Error!void {
         try self.enter();
         defer self.leave();
-        if (visited.contains(term)) return;
-        try visited.put(term, {});
-        const node = self.terms.items[term];
-        switch (node.kind) {
+        if (visited.contains(expr)) return;
+        try visited.put(expr, {});
+        switch (expr.*) {
+            .bvar, .sort, .@"const" => {},
+            .app => |app| {
+                try self.checkSupported(app.@"fn", visited);
+                try self.checkSupported(app.arg, visited);
+            },
+            .lam, .forall_e => |binder| {
+                try self.checkSupported(binder.type, visited);
+                try self.checkSupported(binder.body, visited);
+            },
+            .let_e => |let_e| {
+                try self.checkSupported(let_e.type, visited);
+                try self.checkSupported(let_e.value, visited);
+                try self.checkSupported(let_e.body, visited);
+            },
+            .proj, .nat_val, .str_val => return error.Unsupported,
+        }
+    }
+
+    fn collectExprLevelParams(
+        self: *Checker,
+        expr: *const Expr,
+        visited: *std.AutoHashMap(*const Expr, void),
+        out: *std.ArrayList(*const Name),
+    ) Error!void {
+        try self.enter();
+        defer self.leave();
+        if (visited.contains(expr)) return;
+        try visited.put(expr, {});
+        switch (expr.*) {
             .bvar => {},
-            .sort => try self.collectParams(node.a, out),
-            .@"const" => {
-                for (self.level_pool.items[node.b .. node.b + node.c]) |u| {
-                    try self.collectParams(u, out);
+            .sort => |level| try self.collectParams(level, out),
+            .@"const" => |c| {
+                for (c.levels) |level| {
+                    try self.collectParams(level, out);
                 }
             },
-            .app => {
-                try self.collectTermLevelParams(node.a, visited, out);
-                try self.collectTermLevelParams(node.b, visited, out);
+            .app => |app| {
+                try self.collectExprLevelParams(app.@"fn", visited, out);
+                try self.collectExprLevelParams(app.arg, visited, out);
             },
-            .lam, .forall_e => {
-                try self.collectTermLevelParams(node.a, visited, out);
-                try self.collectTermLevelParams(node.b, visited, out);
+            .lam, .forall_e => |binder| {
+                try self.collectExprLevelParams(binder.type, visited, out);
+                try self.collectExprLevelParams(binder.body, visited, out);
             },
-            .let_e => {
-                try self.collectTermLevelParams(node.a, visited, out);
-                try self.collectTermLevelParams(node.b, visited, out);
-                try self.collectTermLevelParams(node.c, visited, out);
+            .let_e => |let_e| {
+                try self.collectExprLevelParams(let_e.type, visited, out);
+                try self.collectExprLevelParams(let_e.value, visited, out);
+                try self.collectExprLevelParams(let_e.body, visited, out);
             },
+            .proj, .nat_val, .str_val => return error.Unsupported,
         }
     }
 
     fn checkLevelParamsDeclared(
         self: *Checker,
-        decl: export_mod.Decl,
-        terms: []const u32,
+        level_params: []const *const Name,
+        exprs: []const *const Expr,
     ) Error!void {
-        var visited: std.AutoHashMap(u32, void) = .init(self.alloc);
-        var used: std.ArrayList(u32) = .empty;
-        for (terms) |t| {
-            try self.collectTermLevelParams(t, &visited, &used);
+        var visited: std.AutoHashMap(*const Expr, void) = .init(self.alloc);
+        var used: std.ArrayList(*const Name) = .empty;
+        for (exprs) |expr| {
+            try self.collectExprLevelParams(expr, &visited, &used);
         }
         for (used.items) |p| {
-            var declared = false;
-            for (decl.level_params) |slot| {
-                if (self.env.name_canon[slot] == p) declared = true;
-            }
-            if (!declared) return error.Invalid;
+            if (!containsName(level_params, p)) return error.Invalid;
         }
     }
 
@@ -850,50 +750,84 @@ pub const Checker = struct {
     }
 
     fn checkDecl(self: *Checker, decl: export_mod.Decl) Error!void {
-        switch (decl.kind) {
-            .inductive, .quot => return error.Unsupported,
-            else => {},
-        }
-        if (decl.all_len > 1) return error.Unsupported;
+        // Normalize the variants this milestone checks into one shape.
+        const info: DeclInfo = switch (decl) {
+            .axiom => |d| .{
+                .kind = .axiom,
+                .level_params = d.level_params,
+                .type = d.type,
+                .value = null,
+                .is_unsafe = d.is_unsafe,
+            },
+            .def => |d| blk: {
+                if (d.all_len > 1) return error.Unsupported;
+                break :blk .{
+                    .kind = .def,
+                    .level_params = d.level_params,
+                    .type = d.type,
+                    .value = d.value,
+                    .is_unsafe = d.is_unsafe,
+                };
+            },
+            .thm => |d| blk: {
+                if (d.all_len > 1) return error.Unsupported;
+                break :blk .{
+                    .kind = .thm,
+                    .level_params = d.level_params,
+                    .type = d.type,
+                    .value = d.value,
+                    .is_unsafe = false,
+                };
+            },
+            .@"opaque" => |d| blk: {
+                if (d.all_len > 1) return error.Unsupported;
+                break :blk .{
+                    .kind = .@"opaque",
+                    .level_params = d.level_params,
+                    .type = d.type,
+                    .value = d.value,
+                    .is_unsafe = d.is_unsafe,
+                };
+            },
+            .quot, .inductive => return error.Unsupported,
+        };
 
-        const type_term = try self.convertExpr(decl.type_expr.?);
-        const level_params = try self.alloc.alloc(u32, decl.level_params.len);
-        for (decl.level_params, level_params) |slot, *out| {
-            out.* = self.env.name_canon[slot];
-        }
+        var visited: std.AutoHashMap(*const Expr, void) = .init(self.alloc);
+        try self.checkSupported(info.type, &visited);
 
-        self.current_unsafe = decl.is_unsafe;
+        self.current_unsafe = info.is_unsafe;
         defer self.current_unsafe = false;
 
         // The declared type must itself be a type; for theorems, a Prop.
-        const type_sort = try self.inferSort(type_term);
-        if (decl.kind == .thm and
-            !try self.levelDefEq(type_sort, try self.levelZero()))
+        const type_sort = try self.inferSort(info.type);
+        if (info.kind == .thm and
+            !try self.levelDefEq(type_sort, &export_mod.zero_level))
             return error.Invalid;
 
-        var value_term: ?u32 = null;
-        if (decl.value_expr) |value_expr| {
-            if (decl.is_unsafe) {
+        var value: ?*const Expr = null;
+        if (info.value) |value_expr| {
+            if (info.is_unsafe) {
                 // Recorded but not checked, and safe declarations may
                 // not reference it. Its value is never unfolded.
             } else {
-                value_term = try self.convertExpr(value_expr);
+                value = value_expr;
+                try self.checkSupported(value_expr, &visited);
                 try self.checkLevelParamsDeclared(
-                    decl,
-                    &.{ type_term, value_term.? },
+                    info.level_params,
+                    &.{ info.type, value_expr },
                 );
-                try self.check(value_term.?, type_term);
+                try self.check(value_expr, info.type);
             }
         } else {
-            try self.checkLevelParamsDeclared(decl, &.{type_term});
+            try self.checkLevelParamsDeclared(info.level_params, &.{info.type});
         }
 
-        try self.decls.put(decl.name, .{
-            .kind = decl.kind,
-            .level_params = level_params,
-            .type_term = type_term,
-            .value_term = value_term,
-            .is_unsafe = decl.is_unsafe,
+        try self.decls.put(decl.name(), .{
+            .kind = info.kind,
+            .level_params = info.level_params,
+            .type = info.type,
+            .value = value,
+            .is_unsafe = info.is_unsafe,
         });
     }
 };
@@ -995,19 +929,29 @@ test "level equality: max commutes, imax collapses at zero" {
     defer arena.deinit();
     const env = try export_mod.parse(arena.allocator(), meta_line);
     var checker = Checker.init(arena.allocator(), &env);
-    const zero = try checker.levelZero();
-    const one = try checker.levelSucc(zero);
-    const u = try checker.internLevel(.{ .kind = .param, .param = 42 });
-    const v = try checker.internLevel(.{ .kind = .param, .param = 43 });
-    const max_uv = try checker.internLevel(.{ .kind = .max, .a = u, .b = v });
-    const max_vu = try checker.internLevel(.{ .kind = .max, .a = v, .b = u });
-    try std.testing.expect(try checker.levelDefEq(max_uv, max_vu));
+
+    const u_name: Name = .{ .str = .{
+        .pre = &export_mod.anonymous_name,
+        .str = "u",
+    } };
+    const v_name: Name = .{ .str = .{
+        .pre = &export_mod.anonymous_name,
+        .str = "v",
+    } };
+    const zero: Level = .zero;
+    const one: Level = .{ .succ = &zero };
+    const u: Level = .{ .param = &u_name };
+    const v: Level = .{ .param = &v_name };
+    const max_uv: Level = .{ .max = .{ .lhs = &u, .rhs = &v } };
+    const max_vu: Level = .{ .max = .{ .lhs = &v, .rhs = &u } };
+    try std.testing.expect(try checker.levelDefEq(&max_uv, &max_vu));
     // imax u 0 = 0, imax u 1 = max u 1
-    const imax_u0 = try checker.internLevel(.{ .kind = .imax, .a = u, .b = zero });
-    try std.testing.expect(try checker.levelDefEq(imax_u0, zero));
-    const imax_u1 = try checker.internLevel(.{ .kind = .imax, .a = u, .b = one });
-    const max_u1 = try checker.internLevel(.{ .kind = .max, .a = u, .b = one });
-    try std.testing.expect(try checker.levelDefEq(imax_u1, max_u1));
+    const imax_u0: Level = .{ .imax = .{ .lhs = &u, .rhs = &zero } };
+    try std.testing.expect(try checker.levelDefEq(&imax_u0, &zero));
+    const imax_u1: Level = .{ .imax = .{ .lhs = &u, .rhs = &one } };
+    const max_u1: Level = .{ .max = .{ .lhs = &u, .rhs = &one } };
+    try std.testing.expect(try checker.levelDefEq(&imax_u1, &max_u1));
     // max u 1 != succ u
-    try std.testing.expect(!try checker.levelDefEq(max_u1, try checker.levelSucc(u)));
+    const succ_u: Level = .{ .succ = &u };
+    try std.testing.expect(!try checker.levelDefEq(&max_u1, &succ_u));
 }
