@@ -3,10 +3,16 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-/// `error.Invalid` means the input is malformed or ill-formed;
-/// `error.Unsupported` means it is well-formed but beyond this checker.
-pub const Error = error{ Invalid, Unsupported, OutOfMemory };
+pub const Error = error{
+    /// The input is malformed or ill-formed.
+    Invalid,
+    /// The input is well-formed but beyond this checker.
+    Unsupported,
+    OutOfMemory,
+};
 
+/// A Lean name. Parsed names are interned, so within one `Env`
+/// name identity is pointer equality.
 pub const Name = union(enum) {
     anonymous,
     str: struct { pre: *const Name, str: []const u8 },
@@ -17,6 +23,8 @@ pub const anonymous_name: Name = .anonymous;
 
 pub const LevelPair = struct { lhs: *const Level, rhs: *const Level };
 
+/// A universe level. Levels are not interned, so pointer equality
+/// does not imply semantic equality.
 pub const Level = union(enum) {
     zero,
     succ: *const Level,
@@ -27,8 +35,11 @@ pub const Level = union(enum) {
 
 pub const zero_level: Level = .zero;
 
+/// How a binder's argument is passed. Ignored by defeq.
 pub const BinderInfo = enum { default, implicit, strictImplicit, instImplicit };
 
+/// The binder shared by `lam` and `forall_e`. `body` is in the
+/// scope of the bound variable; `name` carries no identity.
 pub const Binder = struct {
     name: *const Name,
     type: *const Expr,
@@ -36,6 +47,8 @@ pub const Binder = struct {
     binder_info: BinderInfo,
 };
 
+/// An expression node. Nodes are shared, so expressions form a DAG
+/// rather than a tree.
 pub const Expr = union(enum) {
     // Wider than the export's u32: shifting a term under binders can
     // push an index past the exported range.
@@ -66,14 +79,20 @@ pub const Expr = union(enum) {
     // parser resolves an mdata index directly to the inner expression.
 };
 
+/// Reducibility hints of a definition. The checker does not
+/// currently use them when unfolding.
 pub const Hints = union(enum) {
     @"opaque",
     abbrev,
     regular: u32,
 };
 
+/// Which quotient declaration this is. Quotients are declined
+/// wholesale for now.
 pub const QuotKind = enum { type, ctor, lift, ind };
 
+/// A declaration. Names are unique within an `Env`, including
+/// against renamed duplicates.
 pub const Decl = union(enum) {
     axiom: struct {
         name: *const Name,
