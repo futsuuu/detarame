@@ -945,3 +945,136 @@ test "deeply nested hints value declines instead of overflowing" {
         parse(arena.allocator(), meta_line ++ deep),
     );
 }
+
+test "reducibility hints: opaque, abbrev and regular parse, unknown declines" {
+    // def f := ... with @[reducible] exports "abbrev"; a plain def
+    // exports {"regular": n} with its unfolding height.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const parse_value = struct {
+        fn call(allocator: Allocator, text: []const u8) !std.json.Value {
+            return std.json.parseFromSliceLeaky(std.json.Value, allocator, text, .{});
+        }
+    }.call;
+    try std.testing.expectEqual(
+        ReducibilityHints.@"opaque",
+        try parseReducibilityHints(try parse_value(alloc, "\"opaque\"")),
+    );
+    try std.testing.expectEqual(
+        ReducibilityHints.abbreviation,
+        try parseReducibilityHints(try parse_value(alloc, "\"abbrev\"")),
+    );
+    try std.testing.expectEqual(
+        ReducibilityHints{ .regular = 3 },
+        try parseReducibilityHints(try parse_value(alloc, "{\"regular\":3}")),
+    );
+    try std.testing.expectError(
+        error.Unsupported,
+        parseReducibilityHints(try parse_value(alloc, "\"semireducible\"")),
+    );
+    try std.testing.expectError(
+        error.Invalid,
+        parseReducibilityHints(try parse_value(alloc, "{\"regular\":-1}")),
+    );
+}
+
+test "value depth pre-scan ignores brackets inside strings" {
+    try checkValueDepth("{\"mdata\":{\"data\":\"[[[[\"}}");
+    try checkValueDepth("{\"ie\":0,\"sort\":0}");
+    const deep = "{\"hints\":" ++ @as([300]u8, @splat('[')) ++ @as([300]u8, @splat(']')) ++ "}";
+    try std.testing.expectError(error.Unsupported, checkValueDepth(deep));
+}
+
+test "names are interned: same components, same pointer" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // Foo.bar defined twice under different indices is one name;
+    // Bar.bar and Foo.1 are different names.
+    const environment = try parse(arena.allocator(), meta_line ++
+        \\{"in":1,"str":{"pre":0,"str":"Foo"}}
+        \\{"in":2,"str":{"pre":1,"str":"bar"}}
+        \\{"in":3,"str":{"pre":1,"str":"bar"}}
+        \\{"in":4,"str":{"pre":0,"str":"Bar"}}
+        \\{"in":5,"str":{"pre":4,"str":"bar"}}
+        \\{"in":6,"num":{"pre":1,"i":1}}
+        \\
+    );
+    try std.testing.expectEqual(environment.names[2], environment.names[3]);
+    try std.testing.expect(environment.names[2] != environment.names[5]);
+    try std.testing.expect(environment.names[2] != environment.names[6]);
+    try std.testing.expectEqual(environment.names[1], environment.names[2].string.prefix);
+}
+
+test "metadata expressions alias the inner expression" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const environment = try parse(arena.allocator(), meta_line ++
+        \\{"ie":0,"sort":0}
+        \\{"ie":1,"mdata":{"expr":0,"data":{"kind":"note"}}}
+        \\
+    );
+    try std.testing.expectEqual(environment.expressions[0], environment.expressions[1]);
+}
+
+test "binder info converts from export spelling" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // fun [inst : Prop] => inst, with an instance-implicit binder.
+    const environment = try parse(arena.allocator(), meta_line ++
+        \\{"in":1,"str":{"pre":0,"str":"inst"}}
+        \\{"ie":0,"sort":0}
+        \\{"bvar":0,"ie":1}
+        \\{"ie":2,"lam":{"binderInfo":"instImplicit","body":1,"name":1,"type":0}}
+        \\
+    );
+    try std.testing.expectEqual(
+        BinderInfo.instance_implicit,
+        environment.expressions[2].lambda.binder_info,
+    );
+}
+
+test "repeated level parameter and bad natural literal are invalid" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    // universe u u in one declaration
+    try std.testing.expectError(error.Invalid, parse(alloc, meta_line ++
+        \\{"in":1,"str":{"pre":0,"str":"f"}}
+        \\{"in":2,"str":{"pre":0,"str":"u"}}
+        \\{"ie":0,"sort":0}
+        \\{"def":{"all":[1],"hints":"opaque","levelParams":[2,2],"name":1,"safety":"safe","type":0,"value":0}}
+        \\
+    ));
+    try std.testing.expectError(error.Invalid, parse(alloc, meta_line ++
+        \\{"ie":0,"natVal":"12a3"}
+        \\
+    ));
+    const environment = try parse(alloc, meta_line ++
+        \\{"ie":0,"natVal":"123"}
+        \\
+    );
+    try std.testing.expectEqualStrings("123", environment.expressions[0].natural_literal);
+}
+
+test "parse a theorem and a definition in declaration order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // theorem trivial : Prop := Prop
+    // def alsoTrivial : Prop := Prop
+    const environment = try parse(arena.allocator(), meta_line ++
+        \\{"in":1,"str":{"pre":0,"str":"trivial"}}
+        \\{"ie":0,"sort":0}
+        \\{"thm":{"all":[1],"levelParams":[],"name":1,"type":0,"value":0}}
+        \\{"in":2,"str":{"pre":0,"str":"alsoTrivial"}}
+        \\{"def":{"all":[2],"hints":{"regular":1},"levelParams":[],"name":2,"safety":"safe","type":0,"value":0}}
+        \\
+    );
+    try std.testing.expectEqual(@as(usize, 1), environment.declarationCount(.theorem));
+    try std.testing.expectEqual(@as(usize, 1), environment.declarationCount(.definition));
+    try std.testing.expectEqualStrings("trivial", environment.declarations[0].name().string.string);
+    try std.testing.expectEqual(
+        ReducibilityHints{ .regular = 1 },
+        environment.declarations[1].definition.reducibility_hints,
+    );
+}
