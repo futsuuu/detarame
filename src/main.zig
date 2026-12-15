@@ -5,12 +5,8 @@
 //! Exit codes follow the Arena contract:
 //!   0  accept   - every declaration checked
 //!   1  reject   - the input is invalid
-//!   2  decline  - well-formed input this checker cannot handle (yet),
+//!   2  decline  - well-formed input this checker cannot handle,
 //!                 or a resource limit was hit
-//!
-//! Anything outside the supported fragment is declined rather than
-//! accepted, keeping the checker sound (no wrong accepts) at every
-//! milestone.
 
 const std = @import("std");
 const export_mod = @import("export.zig");
