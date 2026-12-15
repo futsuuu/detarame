@@ -1,5 +1,5 @@
-// Throwaway benchmark: export.parse (std.json typed + node graph) vs typed-only vs dynamic Value.
-// Usage: zig build-exe -O ReleaseFast bench_json.zig -- <mode> <file> <iters>
+// Throwaway benchmark: lean4export.parse (std.json typed + node graph) vs typed-only vs dynamic Value.
+// Usage: zig build-exe -O ReleaseFast bench_json.zig -- <mode> <file> <iterations>
 //   mode = export | typed | value
 const std = @import("std");
 const lean4export = @import("src/lean4export.zig");
@@ -15,7 +15,7 @@ const BinderSchema = struct {
     binderInfo: enum { default, implicit, strictImplicit, instImplicit },
 };
 const LetSchema = struct { name: u32, type: u32, value: u32, body: u32, nondep: bool };
-const ProjectionSchema = struct { typeName: u32, idx: u32, @"struct": u32 };
+const ProjectionSchema = struct { typeName: u32, index: u32, @"struct": u32 };
 const MetadataSchema = struct { expr: u32, data: std.json.Value };
 const AxiomSchema = struct { name: u32, levelParams: []const u32, type: u32, isUnsafe: bool };
 const DefinitionSchema = struct {
@@ -127,29 +127,29 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(alloc);
     const mode = args[1];
     const src = try std.Io.Dir.cwd().readFileAlloc(init.io, args[2], alloc, .limited(1 << 31));
-    const iters = try std.fmt.parseInt(usize, args[3], 10);
+    const iterations = try std.fmt.parseInt(usize, args[3], 10);
 
     var total: usize = 0;
-    for (0..iters) |_| {
+    for (0..iterations) |_| {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
-        const a = arena.allocator();
+        const allocator = arena.allocator();
         if (std.mem.eql(u8, mode, "export")) {
-            const env = try lean4export.parse(a, src);
-            total += env.exprs.len + env.decls.len;
+            const environment = try lean4export.parse(allocator, src);
+            total += environment.expressions.len + environment.declarations.len;
         } else if (std.mem.eql(u8, mode, "typed")) {
             var lines = std.mem.splitScalar(u8, src, '\n');
             while (lines.next()) |line| {
                 if (line.len == 0) continue;
-                const v = try std.json.parseFromSliceLeaky(LineSchema, a, line, .{});
-                total += @intFromBool(v.app != null) + @intFromBool(v.def != null);
+                const parsed_line = try std.json.parseFromSliceLeaky(LineSchema, allocator, line, .{});
+                total += @intFromBool(parsed_line.app != null) + @intFromBool(parsed_line.def != null);
             }
         } else if (std.mem.eql(u8, mode, "value")) {
             var lines = std.mem.splitScalar(u8, src, '\n');
             while (lines.next()) |line| {
                 if (line.len == 0) continue;
-                const v = try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{});
-                total += v.object.count();
+                const parsed_value = try std.json.parseFromSliceLeaky(std.json.Value, allocator, line, .{});
+                total += parsed_value.object.count();
             }
         } else return error.UnknownMode;
     }

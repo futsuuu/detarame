@@ -1,8 +1,9 @@
 //! Type checker for a fragment of Lean declarations.
 //!
-//! Supported: axiom / def / thm / opaque declarations over
-//! sort / const / app / lam / forall / let / bvar, with universe
-//! levels (succ / max / imax / param), beta / delta / zeta
+//! Supported: axiom / definition / theorem / opaque declarations
+//! over sort / constant / application / lambda / forall / let /
+//! bound variable, with universe levels (successor / max / imax /
+//! parameter), beta / delta / zeta
 //! reduction, eta and proof irrelevance in definitional equality.
 //!
 //! Inductive and quotient declarations, projections, Nat/String
@@ -13,17 +14,17 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const lean4export = @import("lean4export.zig");
-const Env = lean4export.Env;
+const Environment = lean4export.Environment;
 const Error = lean4export.Error;
 const Name = lean4export.Name;
 const Level = lean4export.Level;
-const Expr = lean4export.Expr;
+const ExpressionNode = lean4export.ExpressionNode;
 
-const DeclInfo = struct {
-    kind: lean4export.DeclKind,
-    level_params: []const *const Name,
-    type: *const Expr,
-    value: ?*const Expr,
+const DeclarationInfo = struct {
+    kind: lean4export.DeclarationKind,
+    level_parameters: []const *const Name,
+    type: *const ExpressionNode,
+    value: ?*const ExpressionNode,
     is_unsafe: bool,
 };
 
@@ -34,22 +35,22 @@ const fuel_limit: u64 = 50_000_000;
 
 pub const Checker = struct {
     alloc: Allocator,
-    env: *const Env,
+    environment: *const Environment,
 
     // Checked declarations by name; interned names make the pointer
     // the identity.
-    decls: std.AutoHashMap(*const Name, DeclInfo),
+    declarations: std.AutoHashMap(*const Name, DeclarationInfo),
 
-    ctx: std.ArrayList(*const Expr) = .empty, // binder types, innermost last
+    context: std.ArrayList(*const ExpressionNode) = .empty, // binder types, innermost last
     current_unsafe: bool = false,
     fuel: u64 = fuel_limit,
     depth: usize = 0,
 
-    pub fn init(alloc: Allocator, env: *const Env) Checker {
+    pub fn init(alloc: Allocator, environment: *const Environment) Checker {
         return .{
             .alloc = alloc,
-            .env = env,
-            .decls = .init(alloc),
+            .environment = environment,
+            .declarations = .init(alloc),
         };
     }
 
@@ -68,21 +69,21 @@ pub const Checker = struct {
         self.depth -= 1;
     }
 
-    fn mkLevel(self: *Checker, level: Level) Error!*const Level {
+    fn makeLevel(self: *Checker, level: Level) Error!*const Level {
         const node = try self.alloc.create(Level);
         node.* = level;
         return node;
     }
 
-    fn mkExpr(self: *Checker, expr: Expr) Error!*const Expr {
-        const node = try self.alloc.create(Expr);
-        node.* = expr;
+    fn makeExpression(self: *Checker, expression: ExpressionNode) Error!*const ExpressionNode {
+        const node = try self.alloc.create(ExpressionNode);
+        node.* = expression;
         return node;
     }
 
-    const Atom = struct { param: ?*const Name, offset: u32 };
+    const Atom = struct { parameter: ?*const Name, offset: u32 };
 
-    fn collectParams(
+    fn collectLevelParameters(
         self: *Checker,
         level: *const Level,
         out: *std.ArrayList(*const Name),
@@ -91,14 +92,14 @@ pub const Checker = struct {
         defer self.leave();
         switch (level.*) {
             .zero => {},
-            .succ => |inner| try self.collectParams(inner, out),
+            .successor => |inner| try self.collectLevelParameters(inner, out),
             .max, .imax => |both| {
-                try self.collectParams(both.lhs, out);
-                try self.collectParams(both.rhs, out);
+                try self.collectLevelParameters(both.lhs, out);
+                try self.collectLevelParameters(both.rhs, out);
             },
-            .param => |name| {
-                for (out.items) |p| {
-                    if (p == name) return;
+            .parameter => |name| {
+                for (out.items) |parameter| {
+                    if (parameter == name) return;
                 }
                 try out.append(self.alloc, name);
             },
@@ -114,8 +115,8 @@ pub const Checker = struct {
         defer self.leave();
         return switch (level.*) {
             .zero => true,
-            .succ => false,
-            .param => |name| containsName(zero_set, name),
+            .successor => false,
+            .parameter => |name| containsName(zero_set, name),
             .max => |both| try self.levelIsZero(both.lhs, zero_set) and
                 try self.levelIsZero(both.rhs, zero_set),
             .imax => |both| try self.levelIsZero(both.rhs, zero_set),
@@ -132,10 +133,10 @@ pub const Checker = struct {
         try self.enter();
         defer self.leave();
         switch (level.*) {
-            .zero => try out.append(self.alloc, .{ .param = null, .offset = offset }),
-            .succ => |inner| try self.flattenLevel(inner, zero_set, offset + 1, out),
-            .param => |name| try out.append(self.alloc, .{
-                .param = name,
+            .zero => try out.append(self.alloc, .{ .parameter = null, .offset = offset }),
+            .successor => |inner| try self.flattenLevel(inner, zero_set, offset + 1, out),
+            .parameter => |name| try out.append(self.alloc, .{
+                .parameter = name,
                 .offset = offset,
             }),
             .max => |both| {
@@ -144,7 +145,7 @@ pub const Checker = struct {
             },
             .imax => |both| {
                 if (try self.levelIsZero(both.rhs, zero_set)) {
-                    try out.append(self.alloc, .{ .param = null, .offset = offset });
+                    try out.append(self.alloc, .{ .parameter = null, .offset = offset });
                 } else {
                     try self.flattenLevel(both.lhs, zero_set, offset, out);
                     try self.flattenLevel(both.rhs, zero_set, offset, out);
@@ -160,34 +161,34 @@ pub const Checker = struct {
         return false;
     }
 
-    fn atomsLeq(
-        f: []const Atom,
-        g: []const Atom,
+    fn atomsLessOrEqual(
+        left: []const Atom,
+        right: []const Atom,
         zero_set: []const *const Name,
     ) bool {
-        // Minimum possible value of g (max of its atoms' minima).
-        var g_min: u32 = 0;
-        for (g) |atom| {
-            const m = if (atom.param) |p|
-                atom.offset + @intFromBool(!containsName(zero_set, p))
+        // Minimum possible value of right (max of its atoms' minima).
+        var right_minimum: u32 = 0;
+        for (right) |atom| {
+            const minimum = if (atom.parameter) |parameter|
+                atom.offset + @intFromBool(!containsName(zero_set, parameter))
             else
                 atom.offset;
-            g_min = @max(g_min, m);
+            right_minimum = @max(right_minimum, minimum);
         }
-        for (f) |atom| {
-            if (atom.param) |p| {
-                if (!containsName(zero_set, p)) {
-                    // Unbounded in p: needs a dominating p-atom in g.
+        for (left) |atom| {
+            if (atom.parameter) |parameter| {
+                if (!containsName(zero_set, parameter)) {
+                    // Unbounded in parameter: needs a dominating parameter-atom in right.
                     var dominated = false;
-                    for (g) |other| {
-                        if (other.param == p and other.offset >= atom.offset)
+                    for (right) |other| {
+                        if (other.parameter == parameter and other.offset >= atom.offset)
                             dominated = true;
                     }
                     if (!dominated) return false;
                     continue;
                 }
             }
-            if (atom.offset > g_min) return false;
+            if (atom.offset > right_minimum) return false;
         }
         return true;
     }
@@ -195,156 +196,156 @@ pub const Checker = struct {
     // A level denotes a function from parameter assignments to
     // naturals. Decide equality by case split on which parameters are
     // zero (the only thing `imax` branches on): under a fixed zero
-    // set, every level flattens to a max of atoms `param + offset`
+    // set, every level flattens to a max of atoms `parameter + offset`
     // and constants, and such max-affine functions compare atom by
-    // atom (atomsLeq).
-    fn levelDefEq(self: *Checker, x: *const Level, y: *const Level) Error!bool {
+    // atom (atomsLessOrEqual).
+    fn levelsDefinitionallyEqual(self: *Checker, x: *const Level, y: *const Level) Error!bool {
         if (x == y) return true;
         try self.burn();
-        var params: std.ArrayList(*const Name) = .empty;
-        try self.collectParams(x, &params);
-        try self.collectParams(y, &params);
-        if (params.items.len > 12) return error.Unsupported;
+        var parameters: std.ArrayList(*const Name) = .empty;
+        try self.collectLevelParameters(x, &parameters);
+        try self.collectLevelParameters(y, &parameters);
+        if (parameters.items.len > 12) return error.Unsupported;
 
-        const subsets = @as(usize, 1) << @intCast(params.items.len);
+        const subsets = @as(usize, 1) << @intCast(parameters.items.len);
         for (0..subsets) |mask| {
             var zero_set: std.ArrayList(*const Name) = .empty;
-            for (params.items, 0..) |p, i| {
+            for (parameters.items, 0..) |parameter, i| {
                 if (mask & (@as(usize, 1) << @intCast(i)) != 0)
-                    try zero_set.append(self.alloc, p);
+                    try zero_set.append(self.alloc, parameter);
             }
-            var fx: std.ArrayList(Atom) = .empty;
-            var fy: std.ArrayList(Atom) = .empty;
-            try self.flattenLevel(x, zero_set.items, 0, &fx);
-            try self.flattenLevel(y, zero_set.items, 0, &fy);
-            if (!atomsLeq(fx.items, fy.items, zero_set.items)) return false;
-            if (!atomsLeq(fy.items, fx.items, zero_set.items)) return false;
+            var x_atoms: std.ArrayList(Atom) = .empty;
+            var y_atoms: std.ArrayList(Atom) = .empty;
+            try self.flattenLevel(x, zero_set.items, 0, &x_atoms);
+            try self.flattenLevel(y, zero_set.items, 0, &y_atoms);
+            if (!atomsLessOrEqual(x_atoms.items, y_atoms.items, zero_set.items)) return false;
+            if (!atomsLessOrEqual(y_atoms.items, x_atoms.items, zero_set.items)) return false;
         }
         return true;
     }
 
-    fn substLevel(
+    fn substituteLevel(
         self: *Checker,
         level: *const Level,
-        params: []const *const Name,
+        parameters: []const *const Name,
         args: []const *const Level,
     ) Error!*const Level {
         try self.enter();
         defer self.leave();
         return switch (level.*) {
             .zero => level,
-            .succ => |inner| try self.mkLevel(.{
-                .succ = try self.substLevel(inner, params, args),
+            .successor => |inner| try self.makeLevel(.{
+                .successor = try self.substituteLevel(inner, parameters, args),
             }),
-            .max => |both| try self.mkLevel(.{ .max = .{
-                .lhs = try self.substLevel(both.lhs, params, args),
-                .rhs = try self.substLevel(both.rhs, params, args),
+            .max => |both| try self.makeLevel(.{ .max = .{
+                .lhs = try self.substituteLevel(both.lhs, parameters, args),
+                .rhs = try self.substituteLevel(both.rhs, parameters, args),
             } }),
-            .imax => |both| try self.mkLevel(.{ .imax = .{
-                .lhs = try self.substLevel(both.lhs, params, args),
-                .rhs = try self.substLevel(both.rhs, params, args),
+            .imax => |both| try self.makeLevel(.{ .imax = .{
+                .lhs = try self.substituteLevel(both.lhs, parameters, args),
+                .rhs = try self.substituteLevel(both.rhs, parameters, args),
             } }),
-            .param => |name| blk: {
-                for (params, args) |p, arg| {
-                    if (p == name) break :blk arg;
+            .parameter => |name| blk: {
+                for (parameters, args) |parameter, arg| {
+                    if (parameter == name) break :blk arg;
                 }
                 break :blk level;
             },
         };
     }
 
-    fn substLevelsInExpr(
+    fn substituteLevelsInExpression(
         self: *Checker,
-        expr: *const Expr,
-        params: []const *const Name,
+        expression: *const ExpressionNode,
+        parameters: []const *const Name,
         args: []const *const Level,
-    ) Error!*const Expr {
-        if (params.len == 0) return expr;
+    ) Error!*const ExpressionNode {
+        if (parameters.len == 0) return expression;
         try self.enter();
         defer self.leave();
-        return switch (expr.*) {
-            .bvar => expr,
-            .sort => |level| try self.mkExpr(.{
-                .sort = try self.substLevel(level, params, args),
+        return switch (expression.*) {
+            .bound_variable => expression,
+            .sort => |level| try self.makeExpression(.{
+                .sort = try self.substituteLevel(level, parameters, args),
             }),
-            .@"const" => |c| blk: {
-                const levels = try self.alloc.alloc(*const Level, c.levels.len);
-                for (c.levels, levels) |level, *out| {
-                    out.* = try self.substLevel(level, params, args);
+            .constant => |constant| blk: {
+                const levels = try self.alloc.alloc(*const Level, constant.levels.len);
+                for (constant.levels, levels) |level, *out| {
+                    out.* = try self.substituteLevel(level, parameters, args);
                 }
-                break :blk try self.mkExpr(.{ .@"const" = .{
-                    .name = c.name,
+                break :blk try self.makeExpression(.{ .constant = .{
+                    .name = constant.name,
                     .levels = levels,
                 } });
             },
-            .app => |app| try self.mkExpr(.{ .app = .{
-                .@"fn" = try self.substLevelsInExpr(app.@"fn", params, args),
-                .arg = try self.substLevelsInExpr(app.arg, params, args),
+            .application => |application| try self.makeExpression(.{ .application = .{
+                .function = try self.substituteLevelsInExpression(application.function, parameters, args),
+                .argument = try self.substituteLevelsInExpression(application.argument, parameters, args),
             } }),
-            .lam => |binder| try self.mkExpr(.{
-                .lam = try self.substLevelsInBinder(binder, params, args),
+            .lambda => |binder| try self.makeExpression(.{
+                .lambda = try self.substituteLevelsInBinder(binder, parameters, args),
             }),
-            .forall_e => |binder| try self.mkExpr(.{
-                .forall_e = try self.substLevelsInBinder(binder, params, args),
+            .forall => |binder| try self.makeExpression(.{
+                .forall = try self.substituteLevelsInBinder(binder, parameters, args),
             }),
-            .let_e => |let_e| try self.mkExpr(.{ .let_e = .{
-                .name = let_e.name,
-                .type = try self.substLevelsInExpr(let_e.type, params, args),
-                .value = try self.substLevelsInExpr(let_e.value, params, args),
-                .body = try self.substLevelsInExpr(let_e.body, params, args),
-                .nondep = let_e.nondep,
+            .let => |let_expression| try self.makeExpression(.{ .let = .{
+                .name = let_expression.name,
+                .type = try self.substituteLevelsInExpression(let_expression.type, parameters, args),
+                .value = try self.substituteLevelsInExpression(let_expression.value, parameters, args),
+                .body = try self.substituteLevelsInExpression(let_expression.body, parameters, args),
+                .non_dependent = let_expression.non_dependent,
             } }),
-            .proj, .nat_val, .str_val => return error.Unsupported,
+            .projection, .natural_literal, .string_literal => return error.Unsupported,
         };
     }
 
-    fn substLevelsInBinder(
+    fn substituteLevelsInBinder(
         self: *Checker,
         binder: lean4export.Binder,
-        params: []const *const Name,
+        parameters: []const *const Name,
         args: []const *const Level,
     ) Error!lean4export.Binder {
         return .{
             .name = binder.name,
-            .type = try self.substLevelsInExpr(binder.type, params, args),
-            .body = try self.substLevelsInExpr(binder.body, params, args),
+            .type = try self.substituteLevelsInExpression(binder.type, parameters, args),
+            .body = try self.substituteLevelsInExpression(binder.body, parameters, args),
             .binder_info = binder.binder_info,
         };
     }
 
     fn shift(
         self: *Checker,
-        expr: *const Expr,
+        expression: *const ExpressionNode,
         delta: u32,
         cutoff: u32,
-    ) Error!*const Expr {
-        if (delta == 0) return expr;
+    ) Error!*const ExpressionNode {
+        if (delta == 0) return expression;
         try self.enter();
         defer self.leave();
-        return switch (expr.*) {
-            .bvar => |index| if (index >= cutoff)
-                try self.mkExpr(.{ .bvar = index + delta })
+        return switch (expression.*) {
+            .bound_variable => |index| if (index >= cutoff)
+                try self.makeExpression(.{ .bound_variable = index + delta })
             else
-                expr,
-            .sort, .@"const" => expr,
-            .app => |app| try self.mkExpr(.{ .app = .{
-                .@"fn" = try self.shift(app.@"fn", delta, cutoff),
-                .arg = try self.shift(app.arg, delta, cutoff),
+                expression,
+            .sort, .constant => expression,
+            .application => |application| try self.makeExpression(.{ .application = .{
+                .function = try self.shift(application.function, delta, cutoff),
+                .argument = try self.shift(application.argument, delta, cutoff),
             } }),
-            .lam => |binder| try self.mkExpr(.{
-                .lam = try self.shiftBinder(binder, delta, cutoff),
+            .lambda => |binder| try self.makeExpression(.{
+                .lambda = try self.shiftBinder(binder, delta, cutoff),
             }),
-            .forall_e => |binder| try self.mkExpr(.{
-                .forall_e = try self.shiftBinder(binder, delta, cutoff),
+            .forall => |binder| try self.makeExpression(.{
+                .forall = try self.shiftBinder(binder, delta, cutoff),
             }),
-            .let_e => |let_e| try self.mkExpr(.{ .let_e = .{
-                .name = let_e.name,
-                .type = try self.shift(let_e.type, delta, cutoff),
-                .value = try self.shift(let_e.value, delta, cutoff),
-                .body = try self.shift(let_e.body, delta, cutoff + 1),
-                .nondep = let_e.nondep,
+            .let => |let_expression| try self.makeExpression(.{ .let = .{
+                .name = let_expression.name,
+                .type = try self.shift(let_expression.type, delta, cutoff),
+                .value = try self.shift(let_expression.value, delta, cutoff),
+                .body = try self.shift(let_expression.body, delta, cutoff + 1),
+                .non_dependent = let_expression.non_dependent,
             } }),
-            .proj, .nat_val, .str_val => return error.Unsupported,
+            .projection, .natural_literal, .string_literal => return error.Unsupported,
         };
     }
 
@@ -362,283 +363,283 @@ pub const Checker = struct {
         };
     }
 
-    // Replace bvar `index` by `repl` (shifted appropriately),
-    // decrement higher bvars. `repl` is given in the context outside
+    // Replace bound variable `index` by `replacement` (shifted
+    // decrement higher bvars. `replacement` is given in the context outside
     // the binder.
-    fn subst(
+    fn substitute(
         self: *Checker,
-        expr: *const Expr,
+        expression: *const ExpressionNode,
         index: u32,
-        repl: *const Expr,
-    ) Error!*const Expr {
+        replacement: *const ExpressionNode,
+    ) Error!*const ExpressionNode {
         try self.enter();
         defer self.leave();
-        return switch (expr.*) {
-            .bvar => |i| if (i == index)
-                try self.shift(repl, index, 0)
+        return switch (expression.*) {
+            .bound_variable => |i| if (i == index)
+                try self.shift(replacement, index, 0)
             else if (i > index)
-                try self.mkExpr(.{ .bvar = i - 1 })
+                try self.makeExpression(.{ .bound_variable = i - 1 })
             else
-                expr,
-            .sort, .@"const" => expr,
-            .app => |app| try self.mkExpr(.{ .app = .{
-                .@"fn" = try self.subst(app.@"fn", index, repl),
-                .arg = try self.subst(app.arg, index, repl),
+                expression,
+            .sort, .constant => expression,
+            .application => |application| try self.makeExpression(.{ .application = .{
+                .function = try self.substitute(application.function, index, replacement),
+                .argument = try self.substitute(application.argument, index, replacement),
             } }),
-            .lam => |binder| try self.mkExpr(.{
-                .lam = try self.substBinder(binder, index, repl),
+            .lambda => |binder| try self.makeExpression(.{
+                .lambda = try self.substituteBinder(binder, index, replacement),
             }),
-            .forall_e => |binder| try self.mkExpr(.{
-                .forall_e = try self.substBinder(binder, index, repl),
+            .forall => |binder| try self.makeExpression(.{
+                .forall = try self.substituteBinder(binder, index, replacement),
             }),
-            .let_e => |let_e| try self.mkExpr(.{ .let_e = .{
-                .name = let_e.name,
-                .type = try self.subst(let_e.type, index, repl),
-                .value = try self.subst(let_e.value, index, repl),
-                .body = try self.subst(let_e.body, index + 1, repl),
-                .nondep = let_e.nondep,
+            .let => |let_expression| try self.makeExpression(.{ .let = .{
+                .name = let_expression.name,
+                .type = try self.substitute(let_expression.type, index, replacement),
+                .value = try self.substitute(let_expression.value, index, replacement),
+                .body = try self.substitute(let_expression.body, index + 1, replacement),
+                .non_dependent = let_expression.non_dependent,
             } }),
-            .proj, .nat_val, .str_val => return error.Unsupported,
+            .projection, .natural_literal, .string_literal => return error.Unsupported,
         };
     }
 
-    fn substBinder(
+    fn substituteBinder(
         self: *Checker,
         binder: lean4export.Binder,
         index: u32,
-        repl: *const Expr,
+        replacement: *const ExpressionNode,
     ) Error!lean4export.Binder {
         return .{
             .name = binder.name,
-            .type = try self.subst(binder.type, index, repl),
-            .body = try self.subst(binder.body, index + 1, repl),
+            .type = try self.substitute(binder.type, index, replacement),
+            .body = try self.substitute(binder.body, index + 1, replacement),
             .binder_info = binder.binder_info,
         };
     }
 
-    fn whnf(self: *Checker, expr: *const Expr) Error!*const Expr {
+    fn weakHeadNormalForm(self: *Checker, expression: *const ExpressionNode) Error!*const ExpressionNode {
         try self.enter();
         defer self.leave();
-        return switch (expr.*) {
-            .app => |app| blk: {
-                const f = try self.whnf(app.@"fn");
-                if (f.* == .lam) {
-                    break :blk try self.whnf(try self.subst(f.lam.body, 0, app.arg));
+        return switch (expression.*) {
+            .application => |application| blk: {
+                const function = try self.weakHeadNormalForm(application.function);
+                if (function.* == .lambda) {
+                    break :blk try self.weakHeadNormalForm(try self.substitute(function.lambda.body, 0, application.argument));
                 }
-                break :blk if (f == app.@"fn")
-                    expr
+                break :blk if (function == application.function)
+                    expression
                 else
-                    try self.mkExpr(.{ .app = .{ .@"fn" = f, .arg = app.arg } });
+                    try self.makeExpression(.{ .application = .{ .function = function, .argument = application.argument } });
             },
-            .let_e => |let_e| if (!let_e.nondep)
-                try self.whnf(try self.subst(let_e.body, 0, let_e.value))
+            .let => |let_expression| if (!let_expression.non_dependent)
+                try self.weakHeadNormalForm(try self.substitute(let_expression.body, 0, let_expression.value))
             else
-                expr,
-            .@"const" => |c| blk: {
-                const info = self.decls.get(c.name) orelse break :blk expr;
-                if (info.kind != .def) break :blk expr;
-                const value = info.value orelse break :blk expr;
-                if (c.levels.len != info.level_params.len) break :blk expr;
-                const inst = try self.substLevelsInExpr(
+                expression,
+            .constant => |constant| blk: {
+                const info = self.declarations.get(constant.name) orelse break :blk expression;
+                if (info.kind != .definition) break :blk expression;
+                const value = info.value orelse break :blk expression;
+                if (constant.levels.len != info.level_parameters.len) break :blk expression;
+                const instantiated = try self.substituteLevelsInExpression(
                     value,
-                    info.level_params,
-                    c.levels,
+                    info.level_parameters,
+                    constant.levels,
                 );
-                break :blk try self.whnf(inst);
+                break :blk try self.weakHeadNormalForm(instantiated);
             },
-            else => expr,
+            else => expression,
         };
     }
 
-    fn defEq(self: *Checker, x: *const Expr, y: *const Expr) Error!bool {
+    fn definitionallyEqual(self: *Checker, x: *const ExpressionNode, y: *const ExpressionNode) Error!bool {
         if (x == y) return true;
         try self.enter();
         defer self.leave();
 
-        const wx = try self.whnf(x);
-        const wy = try self.whnf(y);
-        if (wx == wy) return true;
-        if (try self.defEqWhnf(wx, wy)) return true;
+        const x_normal_form = try self.weakHeadNormalForm(x);
+        const y_normal_form = try self.weakHeadNormalForm(y);
+        if (x_normal_form == y_normal_form) return true;
+        if (try self.definitionallyEqualWeakHeadNormalForms(x_normal_form, y_normal_form)) return true;
 
-        if (wx.* == .lam and wy.* != .lam) {
-            if (try self.defEqEta(wx.lam, wy)) return true;
+        if (x_normal_form.* == .lambda and y_normal_form.* != .lambda) {
+            if (try self.definitionallyEqualByEta(x_normal_form.lambda, y_normal_form)) return true;
         }
-        if (wy.* == .lam and wx.* != .lam) {
-            if (try self.defEqEta(wy.lam, wx)) return true;
+        if (y_normal_form.* == .lambda and x_normal_form.* != .lambda) {
+            if (try self.definitionallyEqualByEta(y_normal_form.lambda, x_normal_form)) return true;
         }
 
-        return self.defEqProofIrrel(x, y);
+        return self.definitionallyEqualByProofIrrelevance(x, y);
     }
 
-    fn defEqEta(
+    fn definitionallyEqualByEta(
         self: *Checker,
-        lam: lean4export.Binder,
-        other: *const Expr,
+        lambda: lean4export.Binder,
+        other: *const ExpressionNode,
     ) Error!bool {
         const shifted = try self.shift(other, 1, 0);
-        const bvar0 = try self.mkExpr(.{ .bvar = 0 });
-        const applied = try self.mkExpr(.{
-            .app = .{ .@"fn" = shifted, .arg = bvar0 },
+        const bound_variable_zero = try self.makeExpression(.{ .bound_variable = 0 });
+        const applied = try self.makeExpression(.{
+            .application = .{ .function = shifted, .argument = bound_variable_zero },
         });
-        try self.ctx.append(self.alloc, lam.type);
-        defer _ = self.ctx.pop();
-        return self.defEq(lam.body, applied);
+        try self.context.append(self.alloc, lambda.type);
+        defer _ = self.context.pop();
+        return self.definitionallyEqual(lambda.body, applied);
     }
 
-    fn defEqProofIrrel(self: *Checker, x: *const Expr, y: *const Expr) Error!bool {
-        const tx = self.infer(x) catch |err| switch (err) {
+    fn definitionallyEqualByProofIrrelevance(self: *Checker, x: *const ExpressionNode, y: *const ExpressionNode) Error!bool {
+        const x_type = self.infer(x) catch |err| switch (err) {
             error.Invalid => return false,
             else => return err,
         };
-        const sort_of_tx = self.infer(tx) catch |err| switch (err) {
+        const sort_of_x_type = self.infer(x_type) catch |err| switch (err) {
             error.Invalid => return false,
             else => return err,
         };
-        const s = try self.whnf(sort_of_tx);
-        if (s.* != .sort) return false;
-        if (!try self.levelDefEq(s.sort, &lean4export.zero_level)) return false;
-        const ty = self.infer(y) catch |err| switch (err) {
+        const sort = try self.weakHeadNormalForm(sort_of_x_type);
+        if (sort.* != .sort) return false;
+        if (!try self.levelsDefinitionallyEqual(sort.sort, &lean4export.zero_level)) return false;
+        const y_type = self.infer(y) catch |err| switch (err) {
             error.Invalid => return false,
             else => return err,
         };
-        return self.defEq(tx, ty);
+        return self.definitionallyEqual(x_type, y_type);
     }
 
-    fn defEqWhnf(self: *Checker, x: *const Expr, y: *const Expr) Error!bool {
+    fn definitionallyEqualWeakHeadNormalForms(self: *Checker, x: *const ExpressionNode, y: *const ExpressionNode) Error!bool {
         if (std.meta.activeTag(x.*) != std.meta.activeTag(y.*)) return false;
         return switch (x.*) {
-            .bvar => |index| index == y.bvar,
-            .sort => |level| try self.levelDefEq(level, y.sort),
-            .@"const" => |c| blk: {
-                if (c.name != y.@"const".name) break :blk false;
-                if (c.levels.len != y.@"const".levels.len) break :blk false;
-                for (c.levels, y.@"const".levels) |lx, ly| {
-                    if (!try self.levelDefEq(lx, ly)) break :blk false;
+            .bound_variable => |index| index == y.bound_variable,
+            .sort => |level| try self.levelsDefinitionallyEqual(level, y.sort),
+            .constant => |constant| blk: {
+                if (constant.name != y.constant.name) break :blk false;
+                if (constant.levels.len != y.constant.levels.len) break :blk false;
+                for (constant.levels, y.constant.levels) |lx, ly| {
+                    if (!try self.levelsDefinitionallyEqual(lx, ly)) break :blk false;
                 }
                 break :blk true;
             },
-            .app => |app| try self.defEq(app.@"fn", y.app.@"fn") and
-                try self.defEq(app.arg, y.app.arg),
-            .lam => |binder| try self.defEqBinder(binder, y.lam),
-            .forall_e => |binder| try self.defEqBinder(binder, y.forall_e),
-            .let_e => |let_e| blk: {
-                if (let_e.nondep != y.let_e.nondep) break :blk false;
-                if (!try self.defEq(let_e.type, y.let_e.type)) break :blk false;
-                if (!try self.defEq(let_e.value, y.let_e.value)) break :blk false;
-                try self.ctx.append(self.alloc, let_e.type);
-                defer _ = self.ctx.pop();
-                break :blk try self.defEq(let_e.body, y.let_e.body);
+            .application => |application| try self.definitionallyEqual(application.function, y.application.function) and
+                try self.definitionallyEqual(application.argument, y.application.argument),
+            .lambda => |binder| try self.definitionallyEqualBinders(binder, y.lambda),
+            .forall => |binder| try self.definitionallyEqualBinders(binder, y.forall),
+            .let => |let_expression| blk: {
+                if (let_expression.non_dependent != y.let.non_dependent) break :blk false;
+                if (!try self.definitionallyEqual(let_expression.type, y.let.type)) break :blk false;
+                if (!try self.definitionallyEqual(let_expression.value, y.let.value)) break :blk false;
+                try self.context.append(self.alloc, let_expression.type);
+                defer _ = self.context.pop();
+                break :blk try self.definitionallyEqual(let_expression.body, y.let.body);
             },
             // Unreachable in checked declarations (see checkSupported),
             // but decline rather than guess if one slips through.
-            .proj, .nat_val, .str_val => return error.Unsupported,
+            .projection, .natural_literal, .string_literal => return error.Unsupported,
         };
     }
 
-    fn defEqBinder(
+    fn definitionallyEqualBinders(
         self: *Checker,
         x: lean4export.Binder,
         y: lean4export.Binder,
     ) Error!bool {
-        if (!try self.defEq(x.type, y.type)) return false;
-        try self.ctx.append(self.alloc, x.type);
-        defer _ = self.ctx.pop();
-        return self.defEq(x.body, y.body);
+        if (!try self.definitionallyEqual(x.type, y.type)) return false;
+        try self.context.append(self.alloc, x.type);
+        defer _ = self.context.pop();
+        return self.definitionallyEqual(x.body, y.body);
     }
 
     fn nameIs(name: *const Name, parts: []const []const u8) bool {
-        var cur = name;
+        var current = name;
         var i = parts.len;
         while (i > 0) {
             i -= 1;
-            if (cur.* != .str) return false;
-            if (!std.mem.eql(u8, cur.str.str, parts[i])) return false;
-            cur = cur.str.pre;
+            if (current.* != .string) return false;
+            if (!std.mem.eql(u8, current.string.string, parts[i])) return false;
+            current = current.string.prefix;
         }
-        return cur.* == .anonymous;
+        return current.* == .anonymous;
     }
 
-    fn infer(self: *Checker, expr: *const Expr) Error!*const Expr {
+    fn infer(self: *Checker, expression: *const ExpressionNode) Error!*const ExpressionNode {
         try self.enter();
         defer self.leave();
-        return switch (expr.*) {
-            .bvar => |index| blk: {
-                if (index >= self.ctx.items.len) return error.Invalid;
-                const ty = self.ctx.items[self.ctx.items.len - 1 - @as(usize, @intCast(index))];
-                break :blk try self.shift(ty, @intCast(index + 1), 0);
+        return switch (expression.*) {
+            .bound_variable => |index| blk: {
+                if (index >= self.context.items.len) return error.Invalid;
+                const y_type = self.context.items[self.context.items.len - 1 - @as(usize, @intCast(index))];
+                break :blk try self.shift(y_type, @intCast(index + 1), 0);
             },
-            .sort => |level| try self.mkExpr(.{
-                .sort = try self.mkLevel(.{ .succ = level }),
+            .sort => |level| try self.makeExpression(.{
+                .sort = try self.makeLevel(.{ .successor = level }),
             }),
-            .@"const" => |c| blk: {
+            .constant => |constant| blk: {
                 // native_decide support is declined.
-                if (nameIs(c.name, &.{ "Lean", "trustCompiler" }) or
-                    nameIs(c.name, &.{ "Lean", "ofReduceBool" }))
+                if (nameIs(constant.name, &.{ "Lean", "trustCompiler" }) or
+                    nameIs(constant.name, &.{ "Lean", "ofReduceBool" }))
                     return error.Unsupported;
-                const info = self.decls.get(c.name) orelse
+                const info = self.declarations.get(constant.name) orelse
                     return error.Invalid;
                 if (info.is_unsafe and !self.current_unsafe)
                     return error.Invalid;
-                if (c.levels.len != info.level_params.len)
+                if (constant.levels.len != info.level_parameters.len)
                     return error.Invalid;
-                break :blk try self.substLevelsInExpr(
+                break :blk try self.substituteLevelsInExpression(
                     info.type,
-                    info.level_params,
-                    c.levels,
+                    info.level_parameters,
+                    constant.levels,
                 );
             },
-            .app => |app| blk: {
-                const f_ty = try self.whnf(try self.infer(app.@"fn"));
-                if (f_ty.* != .forall_e) return error.Invalid;
-                try self.check(app.arg, f_ty.forall_e.type);
-                break :blk try self.subst(f_ty.forall_e.body, 0, app.arg);
+            .application => |application| blk: {
+                const function_type = try self.weakHeadNormalForm(try self.infer(application.function));
+                if (function_type.* != .forall) return error.Invalid;
+                try self.check(application.argument, function_type.forall.type);
+                break :blk try self.substitute(function_type.forall.body, 0, application.argument);
             },
-            .lam => |binder| blk: {
+            .lambda => |binder| blk: {
                 try self.checkIsSort(binder.type);
-                try self.ctx.append(self.alloc, binder.type);
-                defer _ = self.ctx.pop();
-                const body_ty = try self.infer(binder.body);
-                break :blk try self.mkExpr(.{ .forall_e = .{
+                try self.context.append(self.alloc, binder.type);
+                defer _ = self.context.pop();
+                const body_type = try self.infer(binder.body);
+                break :blk try self.makeExpression(.{ .forall = .{
                     .name = binder.name,
                     .type = binder.type,
-                    .body = body_ty,
+                    .body = body_type,
                     .binder_info = binder.binder_info,
                 } });
             },
-            .forall_e => |binder| blk: {
-                const dom_sort = try self.inferSort(binder.type);
-                try self.ctx.append(self.alloc, binder.type);
-                defer _ = self.ctx.pop();
+            .forall => |binder| blk: {
+                const domain_sort = try self.inferSort(binder.type);
+                try self.context.append(self.alloc, binder.type);
+                defer _ = self.context.pop();
                 const body_sort = try self.inferSort(binder.body);
-                break :blk try self.mkExpr(.{ .sort = try self.mkLevel(.{
-                    .imax = .{ .lhs = dom_sort, .rhs = body_sort },
+                break :blk try self.makeExpression(.{ .sort = try self.makeLevel(.{
+                    .imax = .{ .lhs = domain_sort, .rhs = body_sort },
                 }) });
             },
-            .let_e => |let_e| blk: {
-                try self.checkIsSort(let_e.type);
-                try self.check(let_e.value, let_e.type);
-                try self.ctx.append(self.alloc, let_e.type);
-                defer _ = self.ctx.pop();
-                const body_ty = try self.infer(let_e.body);
-                break :blk try self.subst(body_ty, 0, let_e.value);
+            .let => |let_expression| blk: {
+                try self.checkIsSort(let_expression.type);
+                try self.check(let_expression.value, let_expression.type);
+                try self.context.append(self.alloc, let_expression.type);
+                defer _ = self.context.pop();
+                const body_type = try self.infer(let_expression.body);
+                break :blk try self.substitute(body_type, 0, let_expression.value);
             },
-            .proj, .nat_val, .str_val => return error.Unsupported,
+            .projection, .natural_literal, .string_literal => return error.Unsupported,
         };
     }
 
-    fn inferSort(self: *Checker, expr: *const Expr) Error!*const Level {
-        const ty = try self.whnf(try self.infer(expr));
-        if (ty.* != .sort) return error.Invalid;
-        return ty.sort;
+    fn inferSort(self: *Checker, expression: *const ExpressionNode) Error!*const Level {
+        const y_type = try self.weakHeadNormalForm(try self.infer(expression));
+        if (y_type.* != .sort) return error.Invalid;
+        return y_type.sort;
     }
 
-    fn checkIsSort(self: *Checker, expr: *const Expr) Error!void {
-        _ = try self.inferSort(expr);
+    fn checkIsSort(self: *Checker, expression: *const ExpressionNode) Error!void {
+        _ = try self.inferSort(expression);
     }
 
-    fn check(self: *Checker, expr: *const Expr, expected: *const Expr) Error!void {
-        const actual = try self.infer(expr);
-        if (!try self.defEq(actual, expected)) return error.Invalid;
+    fn check(self: *Checker, expression: *const ExpressionNode, expected: *const ExpressionNode) Error!void {
+        const actual = try self.infer(expression);
+        if (!try self.definitionallyEqual(actual, expected)) return error.Invalid;
     }
 
     // Decline expressions outside the supported fragment wherever
@@ -647,162 +648,162 @@ pub const Checker = struct {
     // repeatedly.
     fn checkSupported(
         self: *Checker,
-        expr: *const Expr,
-        visited: *std.AutoHashMap(*const Expr, void),
+        expression: *const ExpressionNode,
+        visited: *std.AutoHashMap(*const ExpressionNode, void),
     ) Error!void {
         try self.enter();
         defer self.leave();
-        if (visited.contains(expr)) return;
-        try visited.put(expr, {});
-        switch (expr.*) {
-            .bvar, .sort, .@"const" => {},
-            .app => |app| {
-                try self.checkSupported(app.@"fn", visited);
-                try self.checkSupported(app.arg, visited);
+        if (visited.contains(expression)) return;
+        try visited.put(expression, {});
+        switch (expression.*) {
+            .bound_variable, .sort, .constant => {},
+            .application => |application| {
+                try self.checkSupported(application.function, visited);
+                try self.checkSupported(application.argument, visited);
             },
-            .lam, .forall_e => |binder| {
+            .lambda, .forall => |binder| {
                 try self.checkSupported(binder.type, visited);
                 try self.checkSupported(binder.body, visited);
             },
-            .let_e => |let_e| {
-                try self.checkSupported(let_e.type, visited);
-                try self.checkSupported(let_e.value, visited);
-                try self.checkSupported(let_e.body, visited);
+            .let => |let_expression| {
+                try self.checkSupported(let_expression.type, visited);
+                try self.checkSupported(let_expression.value, visited);
+                try self.checkSupported(let_expression.body, visited);
             },
-            .proj, .nat_val, .str_val => return error.Unsupported,
+            .projection, .natural_literal, .string_literal => return error.Unsupported,
         }
     }
 
-    fn collectExprLevelParams(
+    fn collectExpressionLevelParameters(
         self: *Checker,
-        expr: *const Expr,
-        visited: *std.AutoHashMap(*const Expr, void),
+        expression: *const ExpressionNode,
+        visited: *std.AutoHashMap(*const ExpressionNode, void),
         out: *std.ArrayList(*const Name),
     ) Error!void {
         try self.enter();
         defer self.leave();
-        if (visited.contains(expr)) return;
-        try visited.put(expr, {});
-        switch (expr.*) {
-            .bvar => {},
-            .sort => |level| try self.collectParams(level, out),
-            .@"const" => |c| {
-                for (c.levels) |level| {
-                    try self.collectParams(level, out);
+        if (visited.contains(expression)) return;
+        try visited.put(expression, {});
+        switch (expression.*) {
+            .bound_variable => {},
+            .sort => |level| try self.collectLevelParameters(level, out),
+            .constant => |constant| {
+                for (constant.levels) |level| {
+                    try self.collectLevelParameters(level, out);
                 }
             },
-            .app => |app| {
-                try self.collectExprLevelParams(app.@"fn", visited, out);
-                try self.collectExprLevelParams(app.arg, visited, out);
+            .application => |application| {
+                try self.collectExpressionLevelParameters(application.function, visited, out);
+                try self.collectExpressionLevelParameters(application.argument, visited, out);
             },
-            .lam, .forall_e => |binder| {
-                try self.collectExprLevelParams(binder.type, visited, out);
-                try self.collectExprLevelParams(binder.body, visited, out);
+            .lambda, .forall => |binder| {
+                try self.collectExpressionLevelParameters(binder.type, visited, out);
+                try self.collectExpressionLevelParameters(binder.body, visited, out);
             },
-            .let_e => |let_e| {
-                try self.collectExprLevelParams(let_e.type, visited, out);
-                try self.collectExprLevelParams(let_e.value, visited, out);
-                try self.collectExprLevelParams(let_e.body, visited, out);
+            .let => |let_expression| {
+                try self.collectExpressionLevelParameters(let_expression.type, visited, out);
+                try self.collectExpressionLevelParameters(let_expression.value, visited, out);
+                try self.collectExpressionLevelParameters(let_expression.body, visited, out);
             },
-            .proj, .nat_val, .str_val => return error.Unsupported,
+            .projection, .natural_literal, .string_literal => return error.Unsupported,
         }
     }
 
-    fn checkLevelParamsDeclared(
+    fn checkLevelParametersDeclared(
         self: *Checker,
-        level_params: []const *const Name,
-        exprs: []const *const Expr,
+        level_parameters: []const *const Name,
+        expressions: []const *const ExpressionNode,
     ) Error!void {
-        var visited: std.AutoHashMap(*const Expr, void) = .init(self.alloc);
+        var visited: std.AutoHashMap(*const ExpressionNode, void) = .init(self.alloc);
         var used: std.ArrayList(*const Name) = .empty;
-        for (exprs) |expr| {
-            try self.collectExprLevelParams(expr, &visited, &used);
+        for (expressions) |expression| {
+            try self.collectExpressionLevelParameters(expression, &visited, &used);
         }
-        for (used.items) |p| {
-            if (!containsName(level_params, p)) return error.Invalid;
-        }
-    }
-
-    pub fn checkEnv(self: *Checker) Error!void {
-        for (self.env.decls) |decl| {
-            try self.checkDecl(decl);
+        for (used.items) |parameter| {
+            if (!containsName(level_parameters, parameter)) return error.Invalid;
         }
     }
 
-    fn checkDecl(self: *Checker, decl: lean4export.Decl) Error!void {
-        const info: DeclInfo = switch (decl) {
-            .axiom => |d| .{
+    pub fn checkEnvironment(self: *Checker) Error!void {
+        for (self.environment.declarations) |declaration| {
+            try self.checkDeclaration(declaration);
+        }
+    }
+
+    fn checkDeclaration(self: *Checker, declaration: lean4export.Declaration) Error!void {
+        const info: DeclarationInfo = switch (declaration) {
+            .axiom => |payload| .{
                 .kind = .axiom,
-                .level_params = d.level_params,
-                .type = d.type,
+                .level_parameters = payload.level_parameters,
+                .type = payload.type,
                 .value = null,
-                .is_unsafe = d.is_unsafe,
+                .is_unsafe = payload.is_unsafe,
             },
-            .def => |d| blk: {
-                if (d.all_len > 1) return error.Unsupported;
+            .definition => |payload| blk: {
+                if (payload.mutual_group_size > 1) return error.Unsupported;
                 break :blk .{
-                    .kind = .def,
-                    .level_params = d.level_params,
-                    .type = d.type,
-                    .value = d.value,
-                    .is_unsafe = d.is_unsafe,
+                    .kind = .definition,
+                    .level_parameters = payload.level_parameters,
+                    .type = payload.type,
+                    .value = payload.value,
+                    .is_unsafe = payload.is_unsafe,
                 };
             },
-            .thm => |d| blk: {
-                if (d.all_len > 1) return error.Unsupported;
+            .theorem => |payload| blk: {
+                if (payload.mutual_group_size > 1) return error.Unsupported;
                 break :blk .{
-                    .kind = .thm,
-                    .level_params = d.level_params,
-                    .type = d.type,
-                    .value = d.value,
+                    .kind = .theorem,
+                    .level_parameters = payload.level_parameters,
+                    .type = payload.type,
+                    .value = payload.value,
                     .is_unsafe = false,
                 };
             },
-            .@"opaque" => |d| blk: {
-                if (d.all_len > 1) return error.Unsupported;
+            .@"opaque" => |payload| blk: {
+                if (payload.mutual_group_size > 1) return error.Unsupported;
                 break :blk .{
                     .kind = .@"opaque",
-                    .level_params = d.level_params,
-                    .type = d.type,
-                    .value = d.value,
-                    .is_unsafe = d.is_unsafe,
+                    .level_parameters = payload.level_parameters,
+                    .type = payload.type,
+                    .value = payload.value,
+                    .is_unsafe = payload.is_unsafe,
                 };
             },
-            .quot, .inductive => return error.Unsupported,
+            .quotient, .inductive => return error.Unsupported,
         };
 
-        var visited: std.AutoHashMap(*const Expr, void) = .init(self.alloc);
+        var visited: std.AutoHashMap(*const ExpressionNode, void) = .init(self.alloc);
         try self.checkSupported(info.type, &visited);
 
         self.current_unsafe = info.is_unsafe;
         defer self.current_unsafe = false;
 
         const type_sort = try self.inferSort(info.type);
-        if (info.kind == .thm and
-            !try self.levelDefEq(type_sort, &lean4export.zero_level))
+        if (info.kind == .theorem and
+            !try self.levelsDefinitionallyEqual(type_sort, &lean4export.zero_level))
             return error.Invalid;
 
-        var value: ?*const Expr = null;
-        if (info.value) |value_expr| {
+        var value: ?*const ExpressionNode = null;
+        if (info.value) |value_expression| {
             if (info.is_unsafe) {
                 // Recorded but not checked, and safe declarations may
                 // not reference it. Its value is never unfolded.
             } else {
-                value = value_expr;
-                try self.checkSupported(value_expr, &visited);
-                try self.checkLevelParamsDeclared(
-                    info.level_params,
-                    &.{ info.type, value_expr },
+                value = value_expression;
+                try self.checkSupported(value_expression, &visited);
+                try self.checkLevelParametersDeclared(
+                    info.level_parameters,
+                    &.{ info.type, value_expression },
                 );
-                try self.check(value_expr, info.type);
+                try self.check(value_expression, info.type);
             }
         } else {
-            try self.checkLevelParamsDeclared(info.level_params, &.{info.type});
+            try self.checkLevelParametersDeclared(info.level_parameters, &.{info.type});
         }
 
-        try self.decls.put(decl.name(), .{
+        try self.declarations.put(declaration.name(), .{
             .kind = info.kind,
-            .level_params = info.level_params,
+            .level_parameters = info.level_parameters,
             .type = info.type,
             .value = value,
             .is_unsafe = info.is_unsafe,
@@ -810,9 +811,9 @@ pub const Checker = struct {
     }
 };
 
-pub fn check(alloc: Allocator, env: *const Env) Error!void {
-    var checker = Checker.init(alloc, env);
-    try checker.checkEnv();
+pub fn check(alloc: Allocator, environment: *const Environment) Error!void {
+    var checker = Checker.init(alloc, environment);
+    try checker.checkEnvironment();
 }
 
 const meta_line =
@@ -823,8 +824,8 @@ const meta_line =
 fn checkSource(src: []const u8) Error!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const env = try lean4export.parse(arena.allocator(), src);
-    return check(arena.allocator(), &env);
+    const environment = try lean4export.parse(arena.allocator(), src);
+    return check(arena.allocator(), &environment);
 }
 
 test "basicDef accepts, badDef rejects" {
@@ -848,7 +849,7 @@ test "basicDef accepts, badDef rejects" {
 
 test "beta reduction and dependent type" {
     // def constType : Type -> Type -> Type := fun x y => x
-    // def betaReduction : constType Prop Prop := fun p => p
+    // def betaReduction : constType Prop Prop := fun parameter => parameter
     try checkSource(meta_line ++
         \\{"in":1,"str":{"pre":0,"str":"constType"}}
         \\{"in":2,"str":{"pre":0,"str":"x"}}
@@ -875,7 +876,7 @@ test "beta reduction and dependent type" {
 
 test "self reference rejects, inductive declines" {
     try std.testing.expectError(error.Invalid, checkSource(meta_line ++
-        \\{"in":1,"str":{"pre":0,"str":"p"}}
+        \\{"in":1,"str":{"pre":0,"str":"parameter"}}
         \\{"ie":0,"sort":0}
         \\{"const":{"name":1,"us":[]},"ie":1}
         \\{"thm":{"all":[1],"levelParams":[],"name":1,"type":0,"value":1}}
@@ -886,7 +887,7 @@ test "self reference rejects, inductive declines" {
         \\{"ie":0,"sort":0}
         \\{"in":2,"str":{"pre":1,"str":"rec"}}
         \\{"in":3,"str":{"pre":0,"str":"u"}}
-        \\{"il":1,"param":3}
+        \\{"il":1,"parameter":3}
         \\{"il":2,"succ":1}
         \\{"ie":1,"sort":2}
         \\{"in":4,"str":{"pre":0,"str":"motive"}}
@@ -903,31 +904,31 @@ test "self reference rejects, inductive declines" {
 test "level equality: max commutes, imax collapses at zero" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const env = try lean4export.parse(arena.allocator(), meta_line);
-    var checker = Checker.init(arena.allocator(), &env);
+    const environment = try lean4export.parse(arena.allocator(), meta_line);
+    var checker = Checker.init(arena.allocator(), &environment);
 
-    const u_name: Name = .{ .str = .{
-        .pre = &lean4export.anonymous_name,
-        .str = "u",
+    const u_name: Name = .{ .string = .{
+        .prefix = &lean4export.anonymous_name,
+        .string = "u",
     } };
-    const v_name: Name = .{ .str = .{
-        .pre = &lean4export.anonymous_name,
-        .str = "v",
+    const v_name: Name = .{ .string = .{
+        .prefix = &lean4export.anonymous_name,
+        .string = "v",
     } };
     const zero: Level = .zero;
-    const one: Level = .{ .succ = &zero };
-    const u: Level = .{ .param = &u_name };
-    const v: Level = .{ .param = &v_name };
+    const one: Level = .{ .successor = &zero };
+    const u: Level = .{ .parameter = &u_name };
+    const v: Level = .{ .parameter = &v_name };
     const max_uv: Level = .{ .max = .{ .lhs = &u, .rhs = &v } };
     const max_vu: Level = .{ .max = .{ .lhs = &v, .rhs = &u } };
-    try std.testing.expect(try checker.levelDefEq(&max_uv, &max_vu));
+    try std.testing.expect(try checker.levelsDefinitionallyEqual(&max_uv, &max_vu));
     // imax u 0 = 0, imax u 1 = max u 1
     const imax_u0: Level = .{ .imax = .{ .lhs = &u, .rhs = &zero } };
-    try std.testing.expect(try checker.levelDefEq(&imax_u0, &zero));
+    try std.testing.expect(try checker.levelsDefinitionallyEqual(&imax_u0, &zero));
     const imax_u1: Level = .{ .imax = .{ .lhs = &u, .rhs = &one } };
     const max_u1: Level = .{ .max = .{ .lhs = &u, .rhs = &one } };
-    try std.testing.expect(try checker.levelDefEq(&imax_u1, &max_u1));
+    try std.testing.expect(try checker.levelsDefinitionallyEqual(&imax_u1, &max_u1));
     // max u 1 != succ u
-    const succ_u: Level = .{ .succ = &u };
-    try std.testing.expect(!try checker.levelDefEq(&max_u1, &succ_u));
+    const succ_u: Level = .{ .successor = &u };
+    try std.testing.expect(!try checker.levelsDefinitionallyEqual(&max_u1, &succ_u));
 }

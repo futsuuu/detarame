@@ -44,7 +44,7 @@ pub fn main(init: std.process.Init) void {
         std.process.exit(2);
     };
 
-    const env = lean4export.parse(alloc, src) catch |err| switch (err) {
+    const environment = lean4export.parse(alloc, src) catch |err| switch (err) {
         error.Invalid => {
             std.debug.print("reject: invalid export\n", .{});
             std.process.exit(1);
@@ -61,26 +61,26 @@ pub fn main(init: std.process.Init) void {
 
     if (stats) {
         std.debug.print(
-            "format={s} lean={s} names={d} levels={d} exprs={d} decls={d} " ++
-                "(axiom={d} def={d} thm={d} opaque={d} quot={d} inductive={d})\n",
+            "format={s} lean={s} names={d} levels={d} expressions={d} declarations={d} " ++
+                "(axiom={d} definition={d} theorem={d} opaque={d} quotient={d} inductive={d})\n",
             .{
-                env.format_version,
-                env.lean_version,
-                env.names.len,
-                env.levels.len,
-                env.exprs.len,
-                env.decls.len,
-                env.declCount(.axiom),
-                env.declCount(.def),
-                env.declCount(.thm),
-                env.declCount(.@"opaque"),
-                env.declCount(.quot),
-                env.declCount(.inductive),
+                environment.format_version,
+                environment.lean_version,
+                environment.names.len,
+                environment.levels.len,
+                environment.expressions.len,
+                environment.declarations.len,
+                environment.declarationCount(.axiom),
+                environment.declarationCount(.definition),
+                environment.declarationCount(.theorem),
+                environment.declarationCount(.@"opaque"),
+                environment.declarationCount(.quotient),
+                environment.declarationCount(.inductive),
             },
         );
     }
 
-    checker.check(alloc, &env) catch |err| switch (err) {
+    checker.check(alloc, &environment) catch |err| switch (err) {
         error.Invalid => {
             std.debug.print("reject: type checking failed\n", .{});
             std.process.exit(1);
