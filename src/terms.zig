@@ -4,15 +4,25 @@
 //! equality live in the checker, which owns the declarations.
 
 const std = @import("std");
+
 const Allocator = std.mem.Allocator;
+
 const Environment = @import("environment.zig");
+
 const Name = Environment.Name;
+
 const Level = Environment.Level;
+
 const ExpressionNode = Environment.ExpressionNode;
+
 const anonymous_name = Environment.anonymous_name;
+
 const zero_level = Environment.zero_level;
+
 const Binder = Environment.Binder;
+
 const Budget = @import("budget.zig");
+
 const Levels = @import("levels.zig");
 
 pub const Error = error{
@@ -33,144 +43,6 @@ pub fn create(self: *Terms, expression: ExpressionNode) Allocator.Error!*const E
     const node = try self.alloc.create(ExpressionNode);
     node.* = expression;
     return node;
-}
-
-pub fn substituteLevels(
-    self: *Terms,
-    expression: *const ExpressionNode,
-    parameters: []const *const Name,
-    args: []const *const Level,
-) Error!*const ExpressionNode {
-    if (parameters.len == 0) return expression;
-    try self.budget.enter();
-    defer self.budget.leave();
-    return switch (expression.*) {
-        .bound_variable => expression,
-        .sort => |level| try self.create(.{
-            .sort = try self.levels.substitute(level, parameters, args),
-        }),
-        .constant => |constant| blk: {
-            const levels = try self.alloc.alloc(*const Level, constant.levels.len);
-            for (constant.levels, levels) |level, *out| {
-                out.* = try self.levels.substitute(level, parameters, args);
-            }
-            break :blk try self.create(.{ .constant = .{
-                .name = constant.name,
-                .levels = levels,
-            } });
-        },
-        .application => |application| try self.create(.{ .application = .{
-            .function = try self.substituteLevels(application.function, parameters, args),
-            .argument = try self.substituteLevels(application.argument, parameters, args),
-        } }),
-        .lambda => |binder| try self.create(.{
-            .lambda = try self.substituteLevelsInBinder(binder, parameters, args),
-        }),
-        .forall => |binder| try self.create(.{
-            .forall = try self.substituteLevelsInBinder(binder, parameters, args),
-        }),
-        .let => |let_expression| try self.create(.{ .let = .{
-            .name = let_expression.name,
-            .type = try self.substituteLevels(let_expression.type, parameters, args),
-            .value = try self.substituteLevels(let_expression.value, parameters, args),
-            .body = try self.substituteLevels(let_expression.body, parameters, args),
-            .non_dependent = let_expression.non_dependent,
-        } }),
-        .projection, .natural_literal, .string_literal => return error.Unsupported,
-    };
-}
-
-fn substituteLevelsInBinder(
-    self: *Terms,
-    binder: Binder,
-    parameters: []const *const Name,
-    args: []const *const Level,
-) Error!Binder {
-    return .{
-        .name = binder.name,
-        .type = try self.substituteLevels(binder.type, parameters, args),
-        .body = try self.substituteLevels(binder.body, parameters, args),
-        .binder_info = binder.binder_info,
-    };
-}
-
-pub fn shift(
-    self: *Terms,
-    expression: *const ExpressionNode,
-    delta: u32,
-    cutoff: u32,
-) Error!*const ExpressionNode {
-    if (delta == 0) return expression;
-    try self.budget.enter();
-    defer self.budget.leave();
-    return switch (expression.*) {
-        .bound_variable => |index| if (index >= cutoff)
-            try self.create(.{ .bound_variable = index + delta })
-        else
-            expression,
-        .sort, .constant => expression,
-        .application => |application| try self.create(.{ .application = .{
-            .function = try self.shift(application.function, delta, cutoff),
-            .argument = try self.shift(application.argument, delta, cutoff),
-        } }),
-        .lambda => |binder| try self.create(.{
-            .lambda = try self.shiftBinder(binder, delta, cutoff),
-        }),
-        .forall => |binder| try self.create(.{
-            .forall = try self.shiftBinder(binder, delta, cutoff),
-        }),
-        .let => |let_expression| try self.create(.{ .let = .{
-            .name = let_expression.name,
-            .type = try self.shift(let_expression.type, delta, cutoff),
-            .value = try self.shift(let_expression.value, delta, cutoff),
-            .body = try self.shift(let_expression.body, delta, cutoff + 1),
-            .non_dependent = let_expression.non_dependent,
-        } }),
-        .projection, .natural_literal, .string_literal => return error.Unsupported,
-    };
-}
-
-test shift {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var budget: Budget = .{};
-    var terms: Terms = .{
-        .alloc = arena.allocator(),
-        .budget = &budget,
-        .levels = .{ .alloc = arena.allocator(), .budget = &budget },
-    };
-    // Under one binder, #0 is the binder's variable and #1 is
-    // free: shifting (fun x => #0 #1) by 1 gives (fun x => #0 #2).
-    const x_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "x" } };
-    const prop: ExpressionNode = .{ .sort = &zero_level };
-    const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
-    const bound_one: ExpressionNode = .{ .bound_variable = 1 };
-    const applied: ExpressionNode = .{
-        .application = .{ .function = &bound_zero, .argument = &bound_one },
-    };
-    const lambda: ExpressionNode = .{ .lambda = .{
-        .name = &x_name,
-        .type = &prop,
-        .body = &applied,
-        .binder_info = .default,
-    } };
-    const shifted = try terms.shift(&lambda, 1, 0);
-    try std.testing.expectEqual(@as(u64, 0), shifted.lambda.body.application.function.bound_variable);
-    try std.testing.expectEqual(@as(u64, 2), shifted.lambda.body.application.argument.bound_variable);
-}
-
-fn shiftBinder(
-    self: *Terms,
-    binder: Binder,
-    delta: u32,
-    cutoff: u32,
-) Error!Binder {
-    return .{
-        .name = binder.name,
-        .type = try self.shift(binder.type, delta, cutoff),
-        .body = try self.shift(binder.body, delta, cutoff + 1),
-        .binder_info = binder.binder_info,
-    };
 }
 
 // Replace bound variable `index` by `replacement` (shifted
@@ -264,6 +136,144 @@ fn substituteBinder(
         .name = binder.name,
         .type = try self.substitute(binder.type, index, replacement),
         .body = try self.substitute(binder.body, index + 1, replacement),
+        .binder_info = binder.binder_info,
+    };
+}
+
+pub fn shift(
+    self: *Terms,
+    expression: *const ExpressionNode,
+    delta: u32,
+    cutoff: u32,
+) Error!*const ExpressionNode {
+    if (delta == 0) return expression;
+    try self.budget.enter();
+    defer self.budget.leave();
+    return switch (expression.*) {
+        .bound_variable => |index| if (index >= cutoff)
+            try self.create(.{ .bound_variable = index + delta })
+        else
+            expression,
+        .sort, .constant => expression,
+        .application => |application| try self.create(.{ .application = .{
+            .function = try self.shift(application.function, delta, cutoff),
+            .argument = try self.shift(application.argument, delta, cutoff),
+        } }),
+        .lambda => |binder| try self.create(.{
+            .lambda = try self.shiftBinder(binder, delta, cutoff),
+        }),
+        .forall => |binder| try self.create(.{
+            .forall = try self.shiftBinder(binder, delta, cutoff),
+        }),
+        .let => |let_expression| try self.create(.{ .let = .{
+            .name = let_expression.name,
+            .type = try self.shift(let_expression.type, delta, cutoff),
+            .value = try self.shift(let_expression.value, delta, cutoff),
+            .body = try self.shift(let_expression.body, delta, cutoff + 1),
+            .non_dependent = let_expression.non_dependent,
+        } }),
+        .projection, .natural_literal, .string_literal => return error.Unsupported,
+    };
+}
+
+test shift {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var budget: Budget = .{};
+    var terms: Terms = .{
+        .alloc = arena.allocator(),
+        .budget = &budget,
+        .levels = .{ .alloc = arena.allocator(), .budget = &budget },
+    };
+    // Under one binder, #0 is the binder's variable and #1 is
+    // free: shifting (fun x => #0 #1) by 1 gives (fun x => #0 #2).
+    const x_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "x" } };
+    const prop: ExpressionNode = .{ .sort = &zero_level };
+    const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
+    const bound_one: ExpressionNode = .{ .bound_variable = 1 };
+    const applied: ExpressionNode = .{
+        .application = .{ .function = &bound_zero, .argument = &bound_one },
+    };
+    const lambda: ExpressionNode = .{ .lambda = .{
+        .name = &x_name,
+        .type = &prop,
+        .body = &applied,
+        .binder_info = .default,
+    } };
+    const shifted = try terms.shift(&lambda, 1, 0);
+    try std.testing.expectEqual(@as(u64, 0), shifted.lambda.body.application.function.bound_variable);
+    try std.testing.expectEqual(@as(u64, 2), shifted.lambda.body.application.argument.bound_variable);
+}
+
+fn shiftBinder(
+    self: *Terms,
+    binder: Binder,
+    delta: u32,
+    cutoff: u32,
+) Error!Binder {
+    return .{
+        .name = binder.name,
+        .type = try self.shift(binder.type, delta, cutoff),
+        .body = try self.shift(binder.body, delta, cutoff + 1),
+        .binder_info = binder.binder_info,
+    };
+}
+
+pub fn substituteLevels(
+    self: *Terms,
+    expression: *const ExpressionNode,
+    parameters: []const *const Name,
+    args: []const *const Level,
+) Error!*const ExpressionNode {
+    if (parameters.len == 0) return expression;
+    try self.budget.enter();
+    defer self.budget.leave();
+    return switch (expression.*) {
+        .bound_variable => expression,
+        .sort => |level| try self.create(.{
+            .sort = try self.levels.substitute(level, parameters, args),
+        }),
+        .constant => |constant| blk: {
+            const levels = try self.alloc.alloc(*const Level, constant.levels.len);
+            for (constant.levels, levels) |level, *out| {
+                out.* = try self.levels.substitute(level, parameters, args);
+            }
+            break :blk try self.create(.{ .constant = .{
+                .name = constant.name,
+                .levels = levels,
+            } });
+        },
+        .application => |application| try self.create(.{ .application = .{
+            .function = try self.substituteLevels(application.function, parameters, args),
+            .argument = try self.substituteLevels(application.argument, parameters, args),
+        } }),
+        .lambda => |binder| try self.create(.{
+            .lambda = try self.substituteLevelsInBinder(binder, parameters, args),
+        }),
+        .forall => |binder| try self.create(.{
+            .forall = try self.substituteLevelsInBinder(binder, parameters, args),
+        }),
+        .let => |let_expression| try self.create(.{ .let = .{
+            .name = let_expression.name,
+            .type = try self.substituteLevels(let_expression.type, parameters, args),
+            .value = try self.substituteLevels(let_expression.value, parameters, args),
+            .body = try self.substituteLevels(let_expression.body, parameters, args),
+            .non_dependent = let_expression.non_dependent,
+        } }),
+        .projection, .natural_literal, .string_literal => return error.Unsupported,
+    };
+}
+
+fn substituteLevelsInBinder(
+    self: *Terms,
+    binder: Binder,
+    parameters: []const *const Name,
+    args: []const *const Level,
+) Error!Binder {
+    return .{
+        .name = binder.name,
+        .type = try self.substituteLevels(binder.type, parameters, args),
+        .body = try self.substituteLevels(binder.body, parameters, args),
         .binder_info = binder.binder_info,
     };
 }
