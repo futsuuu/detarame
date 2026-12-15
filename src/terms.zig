@@ -5,7 +5,6 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Error = @import("environment.zig").Error;
 const Name = @import("environment.zig").Name;
 const Level = @import("environment.zig").Level;
 const ExpressionNode = @import("environment.zig").ExpressionNode;
@@ -15,13 +14,21 @@ const Binder = @import("environment.zig").Binder;
 const Budget = @import("budget.zig");
 const Levels = @import("levels.zig");
 
+pub const Error = error{
+    /// The term contains a projection or a Nat/String literal,
+    /// which term operations do not rewrite.
+    Unsupported,
+    OutOfBudget,
+    OutOfMemory,
+};
+
 alloc: Allocator,
 budget: *Budget,
 levels: Levels,
 
 const Terms = @This();
 
-pub fn create(self: *Terms, expression: ExpressionNode) Error!*const ExpressionNode {
+pub fn create(self: *Terms, expression: ExpressionNode) Allocator.Error!*const ExpressionNode {
     const node = try self.alloc.create(ExpressionNode);
     node.* = expression;
     return node;

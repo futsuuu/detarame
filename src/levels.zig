@@ -4,18 +4,25 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Error = @import("environment.zig").Error;
 const Name = @import("environment.zig").Name;
 const Level = @import("environment.zig").Level;
 const anonymous_name = @import("environment.zig").anonymous_name;
 const Budget = @import("budget.zig");
+
+pub const Error = error{
+    /// Too many universe parameters for the case-split decision
+    /// procedure; the equality is declined, not decided.
+    Unsupported,
+    OutOfBudget,
+    OutOfMemory,
+};
 
 alloc: Allocator,
 budget: *Budget,
 
 const Levels = @This();
 
-pub fn create(self: *Levels, level: Level) Error!*const Level {
+pub fn create(self: *Levels, level: Level) Allocator.Error!*const Level {
     const node = try self.alloc.create(Level);
     node.* = level;
     return node;
@@ -27,7 +34,7 @@ pub fn collectParameters(
     self: *Levels,
     level: *const Level,
     out: *std.ArrayList(*const Name),
-) Error!void {
+) error{ OutOfBudget, OutOfMemory }!void {
     try self.budget.enter();
     defer self.budget.leave();
     switch (level.*) {
@@ -50,7 +57,7 @@ fn isZero(
     self: *Levels,
     level: *const Level,
     zero_set: []const *const Name,
-) Error!bool {
+) error{OutOfBudget}!bool {
     try self.budget.enter();
     defer self.budget.leave();
     return switch (level.*) {
@@ -69,7 +76,7 @@ fn flatten(
     zero_set: []const *const Name,
     offset: u32,
     out: *std.ArrayList(Atom),
-) Error!void {
+) error{ OutOfBudget, OutOfMemory }!void {
     try self.budget.enter();
     defer self.budget.leave();
     switch (level.*) {
@@ -271,7 +278,7 @@ pub fn substitute(
     level: *const Level,
     parameters: []const *const Name,
     args: []const *const Level,
-) Error!*const Level {
+) error{ OutOfBudget, OutOfMemory }!*const Level {
     try self.budget.enter();
     defer self.budget.leave();
     return switch (level.*) {

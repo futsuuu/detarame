@@ -15,7 +15,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const lean4export = @import("lean4export.zig");
 const Environment = @import("environment.zig").Environment;
-const Error = @import("environment.zig").Error;
 const Name = @import("environment.zig").Name;
 const Level = @import("environment.zig").Level;
 const ExpressionNode = @import("environment.zig").ExpressionNode;
@@ -27,6 +26,19 @@ const Declaration = @import("environment.zig").Declaration;
 const Budget = @import("budget.zig");
 const Levels = @import("levels.zig");
 const Terms = @import("terms.zig");
+
+/// Errors while checking. `check` maps `OutOfBudget` to
+/// `Unsupported` at the boundary, so callers outside this module
+/// only distinguish reject from decline.
+pub const Error = error{
+    /// The declaration is ill-formed: it does not type check.
+    Invalid,
+    /// Well-formed, but outside the supported fragment.
+    Unsupported,
+    /// The fuel or depth limit was hit; see budget.zig.
+    OutOfBudget,
+    OutOfMemory,
+};
 
 const DeclarationInfo = struct {
     kind: DeclarationKind,
@@ -53,7 +65,7 @@ pub const Checker = struct {
     levels: Levels,
     terms: Terms,
 
-    pub fn init(alloc: Allocator) Error!Checker {
+    pub fn init(alloc: Allocator) Allocator.Error!Checker {
         const budget = try alloc.create(Budget);
         budget.* = .{};
         return .{
@@ -614,7 +626,7 @@ pub const Checker = struct {
         self: *Checker,
         expression: *const ExpressionNode,
         visited: *std.AutoHashMap(*const ExpressionNode, void),
-    ) Error!void {
+    ) error{ Unsupported, OutOfBudget, OutOfMemory }!void {
         try self.budget.enter();
         defer self.budget.leave();
         if (visited.contains(expression)) return;
@@ -668,7 +680,7 @@ pub const Checker = struct {
         expression: *const ExpressionNode,
         visited: *std.AutoHashMap(*const ExpressionNode, void),
         out: *std.ArrayList(*const Name),
-    ) Error!void {
+    ) error{ Unsupported, OutOfBudget, OutOfMemory }!void {
         try self.budget.enter();
         defer self.budget.leave();
         if (visited.contains(expression)) return;
@@ -800,9 +812,17 @@ pub const Checker = struct {
     }
 };
 
-pub fn check(alloc: Allocator, environment: *const Environment) Error!void {
+/// Check every declaration. Running out of budget declines the
+/// input, like an unsupported feature.
+pub fn check(
+    alloc: Allocator,
+    environment: *const Environment,
+) error{ Invalid, Unsupported, OutOfMemory }!void {
     var checker = try Checker.init(alloc);
-    try checker.checkEnvironment(environment);
+    checker.checkEnvironment(environment) catch |err| switch (err) {
+        error.OutOfBudget => return error.Unsupported,
+        else => |remaining| return remaining,
+    };
 }
 
 const meta_line =
@@ -810,7 +830,7 @@ const meta_line =
     \\
 ;
 
-fn checkSource(src: []const u8) Error!void {
+fn checkSource(src: []const u8) error{ Invalid, Unsupported, OutOfMemory }!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const environment = try lean4export.parse(arena.allocator(), src);
