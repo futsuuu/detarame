@@ -2,19 +2,18 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const types = @import("types.zig");
-const Error = types.Error;
-const Name = types.Name;
-const Level = types.Level;
-const BinderInfo = types.BinderInfo;
-const Binder = types.Binder;
-const ExpressionNode = types.ExpressionNode;
-const ReducibilityHints = types.ReducibilityHints;
-const QuotientKind = types.QuotientKind;
-const Declaration = types.Declaration;
-const DeclarationKind = types.DeclarationKind;
-const Environment = types.Environment;
-const zero_level = types.zero_level;
+const Error = @import("environment.zig").Error;
+const Name = @import("environment.zig").Name;
+const Level = @import("environment.zig").Level;
+const BinderInfo = @import("environment.zig").BinderInfo;
+const Binder = @import("environment.zig").Binder;
+const ExpressionNode = @import("environment.zig").ExpressionNode;
+const ReducibilityHints = @import("environment.zig").ReducibilityHints;
+const QuotientKind = @import("environment.zig").QuotientKind;
+const Declaration = @import("environment.zig").Declaration;
+const DeclarationKind = @import("environment.zig").DeclarationKind;
+const Environment = @import("environment.zig").Environment;
+const zero_level = @import("environment.zig").zero_level;
 
 const SafetySchema = enum { unsafe, safe, partial };
 

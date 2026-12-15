@@ -98,7 +98,7 @@ pub fn main(init: std.process.Init) void {
 }
 
 test {
-    _ = @import("types.zig");
+    _ = @import("environment.zig");
     _ = @import("lean4export.zig");
     _ = @import("budget.zig");
     _ = @import("levels.zig");

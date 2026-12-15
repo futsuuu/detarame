@@ -18,6 +18,20 @@ pub const Name = union(enum) {
     anonymous,
     string: struct { prefix: *const Name, string: []const u8 },
     number: struct { prefix: *const Name, value: u64 },
+
+    /// Whether this name is exactly the dotted name `parts`, e.g.
+    /// `&.{ "Lean", "ofReduceBool" }` for `Lean.ofReduceBool`.
+    pub fn is(self: *const Name, parts: []const []const u8) bool {
+        var current = self;
+        var i = parts.len;
+        while (i > 0) {
+            i -= 1;
+            if (current.* != .string) return false;
+            if (!std.mem.eql(u8, current.string.string, parts[i])) return false;
+            current = current.string.prefix;
+        }
+        return current.* == .anonymous;
+    }
 };
 
 pub const anonymous_name: Name = .anonymous;
@@ -173,35 +187,21 @@ pub const Environment = struct {
     }
 };
 
-/// Whether `name` is exactly the dotted name `parts`, e.g.
-/// `&.{ "Lean", "ofReduceBool" }` for `Lean.ofReduceBool`.
-pub fn nameIs(name: *const Name, parts: []const []const u8) bool {
-    var current = name;
-    var i = parts.len;
-    while (i > 0) {
-        i -= 1;
-        if (current.* != .string) return false;
-        if (!std.mem.eql(u8, current.string.string, parts[i])) return false;
-        current = current.string.prefix;
-    }
-    return current.* == .anonymous;
-}
-
-test nameIs {
+test "Name.is matches a dotted name" {
     // Lean.ofReduceBool, as used for the native_decide decline.
     const lean_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "Lean" } };
     const full: Name = .{ .string = .{ .prefix = &lean_name, .string = "ofReduceBool" } };
-    try std.testing.expect(nameIs(&full, &.{ "Lean", "ofReduceBool" }));
+    try std.testing.expect(full.is(&.{ "Lean", "ofReduceBool" }));
 }
 
-test "nameIs does not match a suffix alone" {
+test "Name.is does not match a suffix alone" {
     const lean_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "Lean" } };
     const full: Name = .{ .string = .{ .prefix = &lean_name, .string = "ofReduceBool" } };
-    try std.testing.expect(!nameIs(&full, &.{"ofReduceBool"}));
+    try std.testing.expect(!full.is(&.{"ofReduceBool"}));
 }
 
-test "nameIs does not match a different component" {
+test "Name.is does not match a different component" {
     const lean_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "Lean" } };
     const full: Name = .{ .string = .{ .prefix = &lean_name, .string = "ofReduceBool" } };
-    try std.testing.expect(!nameIs(&full, &.{ "Lean", "trustCompiler" }));
+    try std.testing.expect(!full.is(&.{ "Lean", "trustCompiler" }));
 }
