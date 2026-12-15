@@ -2,7 +2,7 @@
 // Usage: zig build-exe -O ReleaseFast bench_json.zig -- <mode> <file> <iters>
 //   mode = export | typed | value
 const std = @import("std");
-const export_mod = @import("src/export.zig");
+const lean4export = @import("src/lean4export.zig");
 
 const NameStr = struct { pre: u32, str: []const u8 };
 const NameNum = struct { pre: u32, i: u32 };
@@ -135,7 +135,7 @@ pub fn main(init: std.process.Init) !void {
         defer arena.deinit();
         const a = arena.allocator();
         if (std.mem.eql(u8, mode, "export")) {
-            const env = try export_mod.parse(a, src);
+            const env = try lean4export.parse(a, src);
             total += env.exprs.len + env.decls.len;
         } else if (std.mem.eql(u8, mode, "typed")) {
             var lines = std.mem.splitScalar(u8, src, '\n');

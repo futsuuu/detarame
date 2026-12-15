@@ -9,7 +9,7 @@
 //!                 or a resource limit was hit
 
 const std = @import("std");
-const export_mod = @import("export.zig");
+const lean4export = @import("lean4export.zig");
 const checker = @import("checker.zig");
 
 pub fn main(init: std.process.Init) void {
@@ -44,7 +44,7 @@ pub fn main(init: std.process.Init) void {
         std.process.exit(2);
     };
 
-    const env = export_mod.parse(alloc, src) catch |err| switch (err) {
+    const env = lean4export.parse(alloc, src) catch |err| switch (err) {
         error.Invalid => {
             std.debug.print("reject: invalid export\n", .{});
             std.process.exit(1);
@@ -98,6 +98,6 @@ pub fn main(init: std.process.Init) void {
 }
 
 test {
-    _ = @import("export.zig");
+    _ = @import("lean4export.zig");
     _ = @import("checker.zig");
 }

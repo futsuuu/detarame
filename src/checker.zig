@@ -12,15 +12,15 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const export_mod = @import("export.zig");
-const Env = export_mod.Env;
-const Error = export_mod.Error;
-const Name = export_mod.Name;
-const Level = export_mod.Level;
-const Expr = export_mod.Expr;
+const lean4export = @import("lean4export.zig");
+const Env = lean4export.Env;
+const Error = lean4export.Error;
+const Name = lean4export.Name;
+const Level = lean4export.Level;
+const Expr = lean4export.Expr;
 
 const DeclInfo = struct {
-    kind: export_mod.DeclKind,
+    kind: lean4export.DeclKind,
     level_params: []const *const Name,
     type: *const Expr,
     value: ?*const Expr,
@@ -300,10 +300,10 @@ pub const Checker = struct {
 
     fn substLevelsInBinder(
         self: *Checker,
-        binder: export_mod.Binder,
+        binder: lean4export.Binder,
         params: []const *const Name,
         args: []const *const Level,
-    ) Error!export_mod.Binder {
+    ) Error!lean4export.Binder {
         return .{
             .name = binder.name,
             .type = try self.substLevelsInExpr(binder.type, params, args),
@@ -350,10 +350,10 @@ pub const Checker = struct {
 
     fn shiftBinder(
         self: *Checker,
-        binder: export_mod.Binder,
+        binder: lean4export.Binder,
         delta: u32,
         cutoff: u32,
-    ) Error!export_mod.Binder {
+    ) Error!lean4export.Binder {
         return .{
             .name = binder.name,
             .type = try self.shift(binder.type, delta, cutoff),
@@ -404,10 +404,10 @@ pub const Checker = struct {
 
     fn substBinder(
         self: *Checker,
-        binder: export_mod.Binder,
+        binder: lean4export.Binder,
         index: u32,
         repl: *const Expr,
-    ) Error!export_mod.Binder {
+    ) Error!lean4export.Binder {
         return .{
             .name = binder.name,
             .type = try self.subst(binder.type, index, repl),
@@ -472,7 +472,7 @@ pub const Checker = struct {
 
     fn defEqEta(
         self: *Checker,
-        lam: export_mod.Binder,
+        lam: lean4export.Binder,
         other: *const Expr,
     ) Error!bool {
         const shifted = try self.shift(other, 1, 0);
@@ -496,7 +496,7 @@ pub const Checker = struct {
         };
         const s = try self.whnf(sort_of_tx);
         if (s.* != .sort) return false;
-        if (!try self.levelDefEq(s.sort, &export_mod.zero_level)) return false;
+        if (!try self.levelDefEq(s.sort, &lean4export.zero_level)) return false;
         const ty = self.infer(y) catch |err| switch (err) {
             error.Invalid => return false,
             else => return err,
@@ -537,8 +537,8 @@ pub const Checker = struct {
 
     fn defEqBinder(
         self: *Checker,
-        x: export_mod.Binder,
-        y: export_mod.Binder,
+        x: lean4export.Binder,
+        y: lean4export.Binder,
     ) Error!bool {
         if (!try self.defEq(x.type, y.type)) return false;
         try self.ctx.append(self.alloc, x.type);
@@ -729,7 +729,7 @@ pub const Checker = struct {
         }
     }
 
-    fn checkDecl(self: *Checker, decl: export_mod.Decl) Error!void {
+    fn checkDecl(self: *Checker, decl: lean4export.Decl) Error!void {
         const info: DeclInfo = switch (decl) {
             .axiom => |d| .{
                 .kind = .axiom,
@@ -779,7 +779,7 @@ pub const Checker = struct {
 
         const type_sort = try self.inferSort(info.type);
         if (info.kind == .thm and
-            !try self.levelDefEq(type_sort, &export_mod.zero_level))
+            !try self.levelDefEq(type_sort, &lean4export.zero_level))
             return error.Invalid;
 
         var value: ?*const Expr = null;
@@ -823,7 +823,7 @@ const meta_line =
 fn checkSource(src: []const u8) Error!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const env = try export_mod.parse(arena.allocator(), src);
+    const env = try lean4export.parse(arena.allocator(), src);
     return check(arena.allocator(), &env);
 }
 
@@ -903,15 +903,15 @@ test "self reference rejects, inductive declines" {
 test "level equality: max commutes, imax collapses at zero" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const env = try export_mod.parse(arena.allocator(), meta_line);
+    const env = try lean4export.parse(arena.allocator(), meta_line);
     var checker = Checker.init(arena.allocator(), &env);
 
     const u_name: Name = .{ .str = .{
-        .pre = &export_mod.anonymous_name,
+        .pre = &lean4export.anonymous_name,
         .str = "u",
     } };
     const v_name: Name = .{ .str = .{
-        .pre = &export_mod.anonymous_name,
+        .pre = &lean4export.anonymous_name,
         .str = "v",
     } };
     const zero: Level = .zero;
