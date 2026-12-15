@@ -2,7 +2,6 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Error = @import("environment.zig").Error;
 const Name = @import("environment.zig").Name;
 const Level = @import("environment.zig").Level;
 const BinderInfo = @import("environment.zig").BinderInfo;
@@ -14,6 +13,18 @@ const Declaration = @import("environment.zig").Declaration;
 const DeclarationKind = @import("environment.zig").DeclarationKind;
 const Environment = @import("environment.zig").Environment;
 const zero_level = @import("environment.zig").zero_level;
+
+/// Errors while parsing an export. This is the parse contract:
+/// main maps Invalid to reject and the rest to decline. Builder
+/// helpers below declare narrower sets where they cannot produce
+/// every variant.
+pub const Error = error{
+    /// The input is malformed or ill-formed.
+    Invalid,
+    /// The input is well-formed but beyond this checker.
+    Unsupported,
+    OutOfMemory,
+};
 
 const SafetySchema = enum { unsafe, safe, partial };
 
@@ -266,7 +277,7 @@ const Builder = struct {
         };
     }
 
-    fn seedPredefined(self: *Builder) Error!void {
+    fn seedPredefined(self: *Builder) error{OutOfMemory}!void {
         const anonymous = try self.internName(.anonymous);
         try self.name_index.put(0, anonymous);
         try self.names.append(self.alloc, anonymous);
@@ -278,7 +289,7 @@ const Builder = struct {
     // Names are interned structurally, so name identity is pointer
     // equality. That is what makes renamed-duplicate declaration
     // collisions detectable in declareName.
-    fn internName(self: *Builder, name: Name) Error!*const Name {
+    fn internName(self: *Builder, name: Name) error{OutOfMemory}!*const Name {
         const gop = try self.interned_names.getOrPut(name);
         if (!gop.found_existing) {
             const node = try self.alloc.create(Name);
@@ -289,13 +300,13 @@ const Builder = struct {
         return gop.value_ptr.*;
     }
 
-    fn createLevel(self: *Builder, level: Level) Error!*const Level {
+    fn createLevel(self: *Builder, level: Level) Allocator.Error!*const Level {
         const node = try self.alloc.create(Level);
         node.* = level;
         return node;
     }
 
-    fn createExpression(self: *Builder, expression: ExpressionNode) Error!*const ExpressionNode {
+    fn createExpression(self: *Builder, expression: ExpressionNode) Allocator.Error!*const ExpressionNode {
         const node = try self.alloc.create(ExpressionNode);
         node.* = expression;
         return node;
@@ -303,33 +314,33 @@ const Builder = struct {
 
     // Strings parsed without escapes borrow from `src`; escaped ones
     // live in the per-line scratch arena and must be copied out.
-    fn keepString(self: *Builder, s: []const u8) Error![]const u8 {
+    fn keepString(self: *Builder, s: []const u8) Allocator.Error![]const u8 {
         const base = @intFromPtr(self.src.ptr);
         const p = @intFromPtr(s.ptr);
         if (p >= base and p + s.len <= base + self.src.len) return s;
         return self.alloc.dupe(u8, s);
     }
 
-    fn nameReference(self: *Builder, index: u32) Error!*const Name {
+    fn nameReference(self: *Builder, index: u32) error{Invalid}!*const Name {
         return self.name_index.get(index) orelse error.Invalid;
     }
 
-    fn levelReference(self: *Builder, index: u32) Error!*const Level {
+    fn levelReference(self: *Builder, index: u32) error{Invalid}!*const Level {
         return self.level_index.get(index) orelse error.Invalid;
     }
 
-    fn expressionReference(self: *Builder, index: u32) Error!*const ExpressionNode {
+    fn expressionReference(self: *Builder, index: u32) error{Invalid}!*const ExpressionNode {
         return self.expr_index.get(index) orelse error.Invalid;
     }
 
-    fn checkNameReferences(self: *Builder, indices: []const u32) Error!void {
+    fn checkNameReferences(self: *Builder, indices: []const u32) error{Invalid}!void {
         for (indices) |index| _ = try self.nameReference(index);
     }
 
     fn levelParameters(
         self: *Builder,
         indices: []const u32,
-    ) Error![]const *const Name {
+    ) error{ Invalid, OutOfMemory }![]const *const Name {
         const parameters = try self.alloc.alloc(*const Name, indices.len);
         for (indices, parameters) |index, *parameter| parameter.* = try self.nameReference(index);
         for (parameters, 0..) |parameter, i| {
@@ -340,13 +351,13 @@ const Builder = struct {
         return parameters;
     }
 
-    fn declareName(self: *Builder, name: *const Name) Error!void {
+    fn declareName(self: *Builder, name: *const Name) error{ Invalid, OutOfMemory }!void {
         if (name.* == .anonymous) return error.Invalid;
         const gop = try self.declared_names.getOrPut(name);
         if (gop.found_existing) return error.Invalid;
     }
 
-    fn addName(self: *Builder, index: u32, line: *const LineSchema) Error!void {
+    fn addName(self: *Builder, index: u32, line: *const LineSchema) error{ Invalid, OutOfMemory }!void {
         if (self.name_index.contains(index)) return error.Invalid;
 
         const name = if (line.str) |s|
@@ -366,7 +377,7 @@ const Builder = struct {
         try self.name_index.put(index, name);
     }
 
-    fn addLevel(self: *Builder, index: u32, line: *const LineSchema) Error!void {
+    fn addLevel(self: *Builder, index: u32, line: *const LineSchema) error{ Invalid, OutOfMemory }!void {
         if (self.level_index.contains(index)) return error.Invalid;
 
         const level = try self.createLevel(
@@ -392,7 +403,7 @@ const Builder = struct {
         try self.level_index.put(index, level);
     }
 
-    fn addExpression(self: *Builder, index: u32, line: *const LineSchema) Error!void {
+    fn addExpression(self: *Builder, index: u32, line: *const LineSchema) error{ Invalid, OutOfMemory }!void {
         if (self.expr_index.contains(index)) return error.Invalid;
 
         const expression = if (line.bvar) |v|
@@ -448,7 +459,7 @@ const Builder = struct {
         try self.expr_index.put(index, expression);
     }
 
-    fn binder(self: *Builder, v: BinderSchema) Error!Binder {
+    fn binder(self: *Builder, v: BinderSchema) error{Invalid}!Binder {
         return .{
             .name = try self.nameReference(v.name),
             .type = try self.expressionReference(v.type),
@@ -472,7 +483,7 @@ const Builder = struct {
         level_parameter_indices: []const u32,
         type_index: u32,
         value_index: ?u32,
-    ) Error!DeclarationHead {
+    ) error{ Invalid, OutOfMemory }!DeclarationHead {
         const name = try self.nameReference(name_index);
         try self.declareName(name);
         return .{
@@ -539,7 +550,7 @@ const Builder = struct {
         } else return error.Invalid;
     }
 
-    fn addInductive(self: *Builder, v: InductiveSchema) Error!void {
+    fn addInductive(self: *Builder, v: InductiveSchema) error{ Invalid, OutOfMemory }!void {
         if (v.types.len == 0) return error.Invalid;
 
         var first_name: ?*const Name = null;
@@ -578,7 +589,7 @@ const Builder = struct {
     }
 };
 
-fn parseReducibilityHints(v: std.json.Value) Error!ReducibilityHints {
+fn parseReducibilityHints(v: std.json.Value) error{ Invalid, Unsupported }!ReducibilityHints {
     switch (v) {
         .string => |s| {
             if (std.mem.eql(u8, s, "opaque")) return .@"opaque";
@@ -673,7 +684,7 @@ test "parseReducibilityHints rejects a negative regular height" {
 // recursively by std.json, so a deeply nested value there could
 // overflow the stack. Lines containing them get a bracket-depth
 // pre-scan; every other line's nesting is bounded by the schema.
-fn checkValueDepth(line: []const u8) Error!void {
+fn checkValueDepth(line: []const u8) error{Unsupported}!void {
     if (std.mem.indexOf(u8, line, "\"hints\"") == null and
         std.mem.indexOf(u8, line, "\"mdata\"") == null) return;
     var depth: usize = 0;

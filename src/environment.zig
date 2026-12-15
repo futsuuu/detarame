@@ -1,16 +1,7 @@
-//! Kernel syntax shared by the parser and the checker: names,
-//! universe levels, expressions, declarations and the environment
-//! holding them.
+//! The environment a parsed export produces, and the names,
+//! universe levels, expressions and declarations it holds.
 
 const std = @import("std");
-
-pub const Error = error{
-    /// The input is malformed or ill-formed.
-    Invalid,
-    /// The input is well-formed but beyond this checker.
-    Unsupported,
-    OutOfMemory,
-};
 
 /// Parsed names are interned, so within one `Environment` name
 /// identity is pointer equality.
