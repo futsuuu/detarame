@@ -1,0 +1,107 @@
+//! Lean Kernel Arena checker entry point.
+//!
+//! Usage: detarame [--stats] <export.ndjson>
+//!
+//! Exit codes follow the Arena contract:
+//!   0  accept   - every declaration checked
+//!   1  reject   - the input is invalid
+//!   2  decline  - well-formed input this checker cannot handle (yet),
+//!                 or a resource limit was hit
+//!
+//! Anything outside the supported fragment is declined rather than
+//! accepted, keeping the checker sound (no wrong accepts) at every
+//! milestone.
+
+const std = @import("std");
+const export_mod = @import("export.zig");
+const checker = @import("checker.zig");
+
+pub fn main(init: std.process.Init) void {
+    const alloc = init.arena.allocator();
+    const args = init.minimal.args.toSlice(alloc) catch
+        std.process.exit(2);
+
+    var stats = false;
+    var path: ?[]const u8 = null;
+    for (args[1..]) |arg| {
+        if (std.mem.eql(u8, arg, "--stats")) {
+            stats = true;
+        } else if (path == null) {
+            path = arg;
+        } else {
+            std.debug.print("usage: detarame [--stats] <export.ndjson>\n", .{});
+            std.process.exit(2);
+        }
+    }
+    const file_path = path orelse {
+        std.debug.print("usage: detarame [--stats] <export.ndjson>\n", .{});
+        std.process.exit(2);
+    };
+
+    const src = std.Io.Dir.cwd().readFileAlloc(
+        init.io,
+        file_path,
+        alloc,
+        .limited(8 * 1024 * 1024 * 1024),
+    ) catch |err| {
+        std.debug.print("decline: cannot read input: {s}\n", .{@errorName(err)});
+        std.process.exit(2);
+    };
+
+    const env = export_mod.parse(alloc, src) catch |err| switch (err) {
+        error.Invalid => {
+            std.debug.print("reject: invalid export\n", .{});
+            std.process.exit(1);
+        },
+        error.Unsupported => {
+            std.debug.print("decline: unsupported export feature\n", .{});
+            std.process.exit(2);
+        },
+        error.OutOfMemory => {
+            std.debug.print("decline: out of memory\n", .{});
+            std.process.exit(2);
+        },
+    };
+
+    if (stats) {
+        std.debug.print(
+            "format={s} lean={s} names={d} levels={d} exprs={d} decls={d} " ++
+                "(axiom={d} def={d} thm={d} opaque={d} quot={d} inductive={d})\n",
+            .{
+                env.format_version,
+                env.lean_version,
+                env.name_kind.len,
+                env.level_kind.len,
+                env.expr_kind.len,
+                env.decls.len,
+                env.declCount(.axiom),
+                env.declCount(.def),
+                env.declCount(.thm),
+                env.declCount(.@"opaque"),
+                env.declCount(.quot),
+                env.declCount(.inductive),
+            },
+        );
+    }
+
+    checker.check(alloc, &env) catch |err| switch (err) {
+        error.Invalid => {
+            std.debug.print("reject: type checking failed\n", .{});
+            std.process.exit(1);
+        },
+        error.Unsupported => {
+            std.debug.print("decline: unsupported feature\n", .{});
+            std.process.exit(2);
+        },
+        error.OutOfMemory => {
+            std.debug.print("decline: out of memory\n", .{});
+            std.process.exit(2);
+        },
+    };
+    std.process.exit(0);
+}
+
+test {
+    _ = @import("export.zig");
+    _ = @import("checker.zig");
+}

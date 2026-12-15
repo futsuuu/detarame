@@ -1,0 +1,16 @@
+# Template for checkers/detarame.yaml in leanprover/lean-kernel-arena.
+# Fill in url/ref/rev once this repository is published.
+# Note: "zig" must also be added to schemas/checker.json (language enum),
+# LANGUAGES in lka.py, and templates/static/lang/zig.svg.
+description: |
+  **detarame** — an independent Lean 4 kernel checker in Zig.
+  Terms live in struct-of-arrays tables addressed by u32 handles,
+  allocated from arenas only, parsed with std.json against a comptime
+  schema. Anything it cannot decide is declined rather
+  than accepted.
+language: zig
+url: https://github.com/futsuuu/detarame
+ref: main
+rev: 0000000000000000000000000000000000000000
+build: zig build -Doptimize=ReleaseFast
+run: ./zig-out/bin/detarame "$IN"
