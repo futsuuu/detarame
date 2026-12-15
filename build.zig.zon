@@ -9,7 +9,6 @@
         "build.zig.zon",
         "src",
         "tests",
-        "README.md",
         "flake.nix",
     },
 }
