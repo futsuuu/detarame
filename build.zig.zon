@@ -1,15 +1,15 @@
 .{
-    .name = .zig_kernel,
+    .name = .detarame,
     .version = "0.1.0",
-    .fingerprint = 0x1182412c4ace3bdb,
-    .minimum_zig_version = "0.16.0",
+    .fingerprint = 0xb9444a7d2a199d44,
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{},
     .paths = .{
         "build.zig",
         "build.zig.zon",
         "src",
         "tests",
-        "arena",
         "README.md",
+        "flake.nix",
     },
 }
