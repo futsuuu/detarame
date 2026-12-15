@@ -69,13 +69,13 @@ pub const Checker = struct {
         self.depth -= 1;
     }
 
-    fn makeLevel(self: *Checker, level: Level) Error!*const Level {
+    fn createLevel(self: *Checker, level: Level) Error!*const Level {
         const node = try self.alloc.create(Level);
         node.* = level;
         return node;
     }
 
-    fn makeExpression(self: *Checker, expression: ExpressionNode) Error!*const ExpressionNode {
+    fn createExpression(self: *Checker, expression: ExpressionNode) Error!*const ExpressionNode {
         const node = try self.alloc.create(ExpressionNode);
         node.* = expression;
         return node;
@@ -234,14 +234,14 @@ pub const Checker = struct {
         defer self.leave();
         return switch (level.*) {
             .zero => level,
-            .successor => |inner| try self.makeLevel(.{
+            .successor => |inner| try self.createLevel(.{
                 .successor = try self.substituteLevel(inner, parameters, args),
             }),
-            .max => |both| try self.makeLevel(.{ .max = .{
+            .max => |both| try self.createLevel(.{ .max = .{
                 .lhs = try self.substituteLevel(both.lhs, parameters, args),
                 .rhs = try self.substituteLevel(both.rhs, parameters, args),
             } }),
-            .imax => |both| try self.makeLevel(.{ .imax = .{
+            .imax => |both| try self.createLevel(.{ .imax = .{
                 .lhs = try self.substituteLevel(both.lhs, parameters, args),
                 .rhs = try self.substituteLevel(both.rhs, parameters, args),
             } }),
@@ -265,7 +265,7 @@ pub const Checker = struct {
         defer self.leave();
         return switch (expression.*) {
             .bound_variable => expression,
-            .sort => |level| try self.makeExpression(.{
+            .sort => |level| try self.createExpression(.{
                 .sort = try self.substituteLevel(level, parameters, args),
             }),
             .constant => |constant| blk: {
@@ -273,22 +273,22 @@ pub const Checker = struct {
                 for (constant.levels, levels) |level, *out| {
                     out.* = try self.substituteLevel(level, parameters, args);
                 }
-                break :blk try self.makeExpression(.{ .constant = .{
+                break :blk try self.createExpression(.{ .constant = .{
                     .name = constant.name,
                     .levels = levels,
                 } });
             },
-            .application => |application| try self.makeExpression(.{ .application = .{
+            .application => |application| try self.createExpression(.{ .application = .{
                 .function = try self.substituteLevelsInExpression(application.function, parameters, args),
                 .argument = try self.substituteLevelsInExpression(application.argument, parameters, args),
             } }),
-            .lambda => |binder| try self.makeExpression(.{
+            .lambda => |binder| try self.createExpression(.{
                 .lambda = try self.substituteLevelsInBinder(binder, parameters, args),
             }),
-            .forall => |binder| try self.makeExpression(.{
+            .forall => |binder| try self.createExpression(.{
                 .forall = try self.substituteLevelsInBinder(binder, parameters, args),
             }),
-            .let => |let_expression| try self.makeExpression(.{ .let = .{
+            .let => |let_expression| try self.createExpression(.{ .let = .{
                 .name = let_expression.name,
                 .type = try self.substituteLevelsInExpression(let_expression.type, parameters, args),
                 .value = try self.substituteLevelsInExpression(let_expression.value, parameters, args),
@@ -324,21 +324,21 @@ pub const Checker = struct {
         defer self.leave();
         return switch (expression.*) {
             .bound_variable => |index| if (index >= cutoff)
-                try self.makeExpression(.{ .bound_variable = index + delta })
+                try self.createExpression(.{ .bound_variable = index + delta })
             else
                 expression,
             .sort, .constant => expression,
-            .application => |application| try self.makeExpression(.{ .application = .{
+            .application => |application| try self.createExpression(.{ .application = .{
                 .function = try self.shift(application.function, delta, cutoff),
                 .argument = try self.shift(application.argument, delta, cutoff),
             } }),
-            .lambda => |binder| try self.makeExpression(.{
+            .lambda => |binder| try self.createExpression(.{
                 .lambda = try self.shiftBinder(binder, delta, cutoff),
             }),
-            .forall => |binder| try self.makeExpression(.{
+            .forall => |binder| try self.createExpression(.{
                 .forall = try self.shiftBinder(binder, delta, cutoff),
             }),
-            .let => |let_expression| try self.makeExpression(.{ .let = .{
+            .let => |let_expression| try self.createExpression(.{ .let = .{
                 .name = let_expression.name,
                 .type = try self.shift(let_expression.type, delta, cutoff),
                 .value = try self.shift(let_expression.value, delta, cutoff),
@@ -378,21 +378,21 @@ pub const Checker = struct {
             .bound_variable => |i| if (i == index)
                 try self.shift(replacement, index, 0)
             else if (i > index)
-                try self.makeExpression(.{ .bound_variable = i - 1 })
+                try self.createExpression(.{ .bound_variable = i - 1 })
             else
                 expression,
             .sort, .constant => expression,
-            .application => |application| try self.makeExpression(.{ .application = .{
+            .application => |application| try self.createExpression(.{ .application = .{
                 .function = try self.substitute(application.function, index, replacement),
                 .argument = try self.substitute(application.argument, index, replacement),
             } }),
-            .lambda => |binder| try self.makeExpression(.{
+            .lambda => |binder| try self.createExpression(.{
                 .lambda = try self.substituteBinder(binder, index, replacement),
             }),
-            .forall => |binder| try self.makeExpression(.{
+            .forall => |binder| try self.createExpression(.{
                 .forall = try self.substituteBinder(binder, index, replacement),
             }),
-            .let => |let_expression| try self.makeExpression(.{ .let = .{
+            .let => |let_expression| try self.createExpression(.{ .let = .{
                 .name = let_expression.name,
                 .type = try self.substitute(let_expression.type, index, replacement),
                 .value = try self.substitute(let_expression.value, index, replacement),
@@ -429,7 +429,7 @@ pub const Checker = struct {
                 break :blk if (function == application.function)
                     expression
                 else
-                    try self.makeExpression(.{ .application = .{ .function = function, .argument = application.argument } });
+                    try self.createExpression(.{ .application = .{ .function = function, .argument = application.argument } });
             },
             .let => |let_expression| if (!let_expression.non_dependent)
                 try self.weakHeadNormalForm(try self.substitute(let_expression.body, 0, let_expression.value))
@@ -477,8 +477,8 @@ pub const Checker = struct {
         other: *const ExpressionNode,
     ) Error!bool {
         const shifted = try self.shift(other, 1, 0);
-        const bound_variable_zero = try self.makeExpression(.{ .bound_variable = 0 });
-        const applied = try self.makeExpression(.{
+        const bound_variable_zero = try self.createExpression(.{ .bound_variable = 0 });
+        const applied = try self.createExpression(.{
             .application = .{ .function = shifted, .argument = bound_variable_zero },
         });
         try self.context.append(self.alloc, lambda.type);
@@ -568,8 +568,8 @@ pub const Checker = struct {
                 const y_type = self.context.items[self.context.items.len - 1 - @as(usize, @intCast(index))];
                 break :blk try self.shift(y_type, @intCast(index + 1), 0);
             },
-            .sort => |level| try self.makeExpression(.{
-                .sort = try self.makeLevel(.{ .successor = level }),
+            .sort => |level| try self.createExpression(.{
+                .sort = try self.createLevel(.{ .successor = level }),
             }),
             .constant => |constant| blk: {
                 // native_decide support is declined.
@@ -599,7 +599,7 @@ pub const Checker = struct {
                 try self.context.append(self.alloc, binder.type);
                 defer _ = self.context.pop();
                 const body_type = try self.infer(binder.body);
-                break :blk try self.makeExpression(.{ .forall = .{
+                break :blk try self.createExpression(.{ .forall = .{
                     .name = binder.name,
                     .type = binder.type,
                     .body = body_type,
@@ -611,7 +611,7 @@ pub const Checker = struct {
                 try self.context.append(self.alloc, binder.type);
                 defer _ = self.context.pop();
                 const body_sort = try self.inferSort(binder.body);
-                break :blk try self.makeExpression(.{ .sort = try self.makeLevel(.{
+                break :blk try self.createExpression(.{ .sort = try self.createLevel(.{
                     .imax = .{ .lhs = domain_sort, .rhs = body_sort },
                 }) });
             },
