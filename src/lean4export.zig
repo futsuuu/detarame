@@ -755,6 +755,77 @@ fn parseReducibilityHints(v: std.json.Value) Error!ReducibilityHints {
     }
 }
 
+test parseReducibilityHints {
+    // A plain def exports {"regular": n} with its unfolding height.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const value = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena.allocator(),
+        "{\"regular\":3}",
+        .{},
+    );
+    try std.testing.expectEqual(
+        ReducibilityHints{ .regular = 3 },
+        try parseReducibilityHints(value),
+    );
+}
+
+test "parseReducibilityHints reads opaque" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const value = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena.allocator(),
+        "\"opaque\"",
+        .{},
+    );
+    try std.testing.expectEqual(
+        ReducibilityHints.@"opaque",
+        try parseReducibilityHints(value),
+    );
+}
+
+test "parseReducibilityHints reads abbrev as abbreviation" {
+    // def f := ... with @[reducible] exports "abbrev".
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const value = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena.allocator(),
+        "\"abbrev\"",
+        .{},
+    );
+    try std.testing.expectEqual(
+        ReducibilityHints.abbreviation,
+        try parseReducibilityHints(value),
+    );
+}
+
+test "parseReducibilityHints declines an unknown hint" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const value = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena.allocator(),
+        "\"semireducible\"",
+        .{},
+    );
+    try std.testing.expectError(error.Unsupported, parseReducibilityHints(value));
+}
+
+test "parseReducibilityHints rejects a negative regular height" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const value = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena.allocator(),
+        "{\"regular\":-1}",
+        .{},
+    );
+    try std.testing.expectError(error.Invalid, parseReducibilityHints(value));
+}
+
 // The two `std.json.Value` fields (`hints`, `mdata.data`) are parsed
 // recursively by std.json, so a deeply nested value there could
 // overflow the stack. Lines containing them get a bracket-depth
@@ -786,6 +857,19 @@ fn checkValueDepth(line: []const u8) Error!void {
             else => {},
         }
     }
+}
+
+test checkValueDepth {
+    const deep = "{\"hints\":" ++ @as([300]u8, @splat('[')) ++ @as([300]u8, @splat(']')) ++ "}";
+    try std.testing.expectError(error.Unsupported, checkValueDepth(deep));
+}
+
+test "checkValueDepth ignores brackets inside strings" {
+    try checkValueDepth("{\"mdata\":{\"data\":\"[[[[\"}}");
+}
+
+test "checkValueDepth skips lines without hints or mdata" {
+    try checkValueDepth("{\"ie\":0,\"sort\":0}");
 }
 
 // Parsing is typed: `LineSchema` is the schema and std.json generates the
@@ -864,7 +948,7 @@ const meta_line =
     \\
 ;
 
-test "parse basicDef" {
+test parse {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const environment = try parse(arena.allocator(), meta_line ++
@@ -880,16 +964,20 @@ test "parse basicDef" {
     try std.testing.expectEqual(DeclarationKind.definition, std.meta.activeTag(environment.declarations[0]));
 }
 
-test "duplicate index and dangling reference are invalid" {
+test "parse rejects a duplicate index" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const allocator = arena.allocator();
-    try std.testing.expectError(error.Invalid, parse(allocator, meta_line ++
+    try std.testing.expectError(error.Invalid, parse(arena.allocator(), meta_line ++
         \\{"ie":0,"sort":0}
         \\{"ie":0,"sort":0}
         \\
     ));
-    try std.testing.expectError(error.Invalid, parse(allocator, meta_line ++
+}
+
+test "parse rejects a dangling reference" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.Invalid, parse(arena.allocator(), meta_line ++
         \\{"ie":0,"app":{"fn":9,"arg":9}}
         \\
     ));
@@ -946,46 +1034,6 @@ test "deeply nested hints value declines instead of overflowing" {
     );
 }
 
-test "reducibility hints: opaque, abbrev and regular parse, unknown declines" {
-    // def f := ... with @[reducible] exports "abbrev"; a plain def
-    // exports {"regular": n} with its unfolding height.
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    const parse_value = struct {
-        fn call(allocator: Allocator, text: []const u8) !std.json.Value {
-            return std.json.parseFromSliceLeaky(std.json.Value, allocator, text, .{});
-        }
-    }.call;
-    try std.testing.expectEqual(
-        ReducibilityHints.@"opaque",
-        try parseReducibilityHints(try parse_value(alloc, "\"opaque\"")),
-    );
-    try std.testing.expectEqual(
-        ReducibilityHints.abbreviation,
-        try parseReducibilityHints(try parse_value(alloc, "\"abbrev\"")),
-    );
-    try std.testing.expectEqual(
-        ReducibilityHints{ .regular = 3 },
-        try parseReducibilityHints(try parse_value(alloc, "{\"regular\":3}")),
-    );
-    try std.testing.expectError(
-        error.Unsupported,
-        parseReducibilityHints(try parse_value(alloc, "\"semireducible\"")),
-    );
-    try std.testing.expectError(
-        error.Invalid,
-        parseReducibilityHints(try parse_value(alloc, "{\"regular\":-1}")),
-    );
-}
-
-test "value depth pre-scan ignores brackets inside strings" {
-    try checkValueDepth("{\"mdata\":{\"data\":\"[[[[\"}}");
-    try checkValueDepth("{\"ie\":0,\"sort\":0}");
-    const deep = "{\"hints\":" ++ @as([300]u8, @splat('[')) ++ @as([300]u8, @splat(']')) ++ "}";
-    try std.testing.expectError(error.Unsupported, checkValueDepth(deep));
-}
-
 test "names are interned: same components, same pointer" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1034,23 +1082,32 @@ test "binder info converts from export spelling" {
     );
 }
 
-test "repeated level parameter and bad natural literal are invalid" {
+test "parse rejects a repeated level parameter" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const alloc = arena.allocator();
     // universe u u in one declaration
-    try std.testing.expectError(error.Invalid, parse(alloc, meta_line ++
+    try std.testing.expectError(error.Invalid, parse(arena.allocator(), meta_line ++
         \\{"in":1,"str":{"pre":0,"str":"f"}}
         \\{"in":2,"str":{"pre":0,"str":"u"}}
         \\{"ie":0,"sort":0}
         \\{"def":{"all":[1],"hints":"opaque","levelParams":[2,2],"name":1,"safety":"safe","type":0,"value":0}}
         \\
     ));
-    try std.testing.expectError(error.Invalid, parse(alloc, meta_line ++
+}
+
+test "parse rejects a malformed natural literal" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.Invalid, parse(arena.allocator(), meta_line ++
         \\{"ie":0,"natVal":"12a3"}
         \\
     ));
-    const environment = try parse(alloc, meta_line ++
+}
+
+test "parse reads a natural literal" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const environment = try parse(arena.allocator(), meta_line ++
         \\{"ie":0,"natVal":"123"}
         \\
     );
