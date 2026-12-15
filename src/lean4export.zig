@@ -1,29 +1,17 @@
 //! lean4export NDJSON parsing.
 
 const std = @import("std");
-
 const Allocator = std.mem.Allocator;
-
 const Environment = @import("environment.zig");
-
 const Name = Environment.Name;
-
 const Level = Environment.Level;
-
 const BinderInfo = Environment.BinderInfo;
-
 const Binder = Environment.Binder;
-
 const ExpressionNode = Environment.ExpressionNode;
-
 const ReducibilityHints = Environment.ReducibilityHints;
-
 const QuotientKind = Environment.QuotientKind;
-
 const Declaration = Environment.Declaration;
-
 const DeclarationKind = Environment.DeclarationKind;
-
 const zero_level = Environment.zero_level;
 
 /// Errors while parsing an export. This is the parse contract:
@@ -341,13 +329,9 @@ const QuotientKindSchema = enum {
 };
 
 const NameStringSchema = struct { pre: u32, str: []const u8 };
-
 const NameNumberSchema = struct { pre: u32, i: u32 };
-
 const ConstantSchema = struct { name: u32, us: []const u32 };
-
 const ApplicationSchema = struct { @"fn": u32, arg: u32 };
-
 const BinderSchema = struct {
     name: u32,
     type: u32,
@@ -364,9 +348,7 @@ const LetSchema = struct {
 };
 
 const ProjectionSchema = struct { typeName: u32, idx: u32, @"struct": u32 };
-
 const MetadataSchema = struct { expr: u32, data: std.json.Value };
-
 const AxiomSchema = struct {
     name: u32,
     levelParams: []const u32,
@@ -434,7 +416,6 @@ const ConstructorSchema = struct {
 };
 
 const RecursorRuleSchema = struct { ctor: u32, nfields: u32, rhs: u32 };
-
 const RecursorSchema = struct {
     name: u32,
     levelParams: []const u32,

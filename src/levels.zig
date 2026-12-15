@@ -3,17 +3,11 @@
 //! Budget; no environment is consulted.
 
 const std = @import("std");
-
 const Allocator = std.mem.Allocator;
-
 const Environment = @import("environment.zig");
-
 const Name = Environment.Name;
-
 const Level = Environment.Level;
-
 const anonymous_name = Environment.anonymous_name;
-
 const Budget = @import("budget.zig");
 
 pub const Error = error{

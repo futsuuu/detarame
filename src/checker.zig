@@ -12,33 +12,19 @@
 //! not checked, and safe declarations may not reference them.
 
 const std = @import("std");
-
 const Allocator = std.mem.Allocator;
-
 const lean4export = @import("lean4export.zig");
-
 const Environment = @import("environment.zig");
-
 const Name = Environment.Name;
-
 const Level = Environment.Level;
-
 const ExpressionNode = Environment.ExpressionNode;
-
 const anonymous_name = Environment.anonymous_name;
-
 const zero_level = Environment.zero_level;
-
 const Binder = Environment.Binder;
-
 const DeclarationKind = Environment.DeclarationKind;
-
 const Declaration = Environment.Declaration;
-
 const Budget = @import("budget.zig");
-
 const Levels = @import("levels.zig");
-
 const Terms = @import("terms.zig");
 
 /// Errors while checking. `check` maps `OutOfBudget` to

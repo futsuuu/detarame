@@ -4,25 +4,15 @@
 //! equality live in the checker, which owns the declarations.
 
 const std = @import("std");
-
 const Allocator = std.mem.Allocator;
-
 const Environment = @import("environment.zig");
-
 const Name = Environment.Name;
-
 const Level = Environment.Level;
-
 const ExpressionNode = Environment.ExpressionNode;
-
 const anonymous_name = Environment.anonymous_name;
-
 const zero_level = Environment.zero_level;
-
 const Binder = Environment.Binder;
-
 const Budget = @import("budget.zig");
-
 const Levels = @import("levels.zig");
 
 pub const Error = error{
