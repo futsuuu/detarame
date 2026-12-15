@@ -640,26 +640,6 @@ const Builder = struct {
         };
     }
 
-    fn parseReducibilityHints(v: std.json.Value) Error!ReducibilityHints {
-        switch (v) {
-            .string => |s| {
-                if (std.mem.eql(u8, s, "opaque")) return .@"opaque";
-                if (std.mem.eql(u8, s, "abbrev")) return .abbreviation;
-                return error.Unsupported;
-            },
-            .object => |object| {
-                if (object.count() != 1) return error.Invalid;
-                const regular = object.get("regular") orelse
-                    return error.Unsupported;
-                if (regular != .integer or regular.integer < 0 or
-                    regular.integer > std.math.maxInt(u32))
-                    return error.Invalid;
-                return .{ .regular = @intCast(regular.integer) };
-            },
-            else => return error.Invalid,
-        }
-    }
-
     fn addDeclaration(self: *Builder, line: *const LineSchema) Error!void {
         if (line.axiom) |v| {
             const head = try self.declarationHead(v.name, v.levelParams, v.type, null);
@@ -754,6 +734,26 @@ const Builder = struct {
         } });
     }
 };
+
+fn parseReducibilityHints(v: std.json.Value) Error!ReducibilityHints {
+    switch (v) {
+        .string => |s| {
+            if (std.mem.eql(u8, s, "opaque")) return .@"opaque";
+            if (std.mem.eql(u8, s, "abbrev")) return .abbreviation;
+            return error.Unsupported;
+        },
+        .object => |object| {
+            if (object.count() != 1) return error.Invalid;
+            const regular = object.get("regular") orelse
+                return error.Unsupported;
+            if (regular != .integer or regular.integer < 0 or
+                regular.integer > std.math.maxInt(u32))
+                return error.Invalid;
+            return .{ .regular = @intCast(regular.integer) };
+        },
+        else => return error.Invalid,
+    }
+}
 
 // The two `std.json.Value` fields (`hints`, `mdata.data`) are parsed
 // recursively by std.json, so a deeply nested value there could

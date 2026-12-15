@@ -154,13 +154,6 @@ pub const Checker = struct {
         }
     }
 
-    fn containsName(names: []const *const Name, name: *const Name) bool {
-        for (names) |n| {
-            if (n == name) return true;
-        }
-        return false;
-    }
-
     fn atomsLessOrEqual(
         left: []const Atom,
         right: []const Atom,
@@ -547,18 +540,6 @@ pub const Checker = struct {
         return self.definitionallyEqual(x.body, y.body);
     }
 
-    fn nameIs(name: *const Name, parts: []const []const u8) bool {
-        var current = name;
-        var i = parts.len;
-        while (i > 0) {
-            i -= 1;
-            if (current.* != .string) return false;
-            if (!std.mem.eql(u8, current.string.string, parts[i])) return false;
-            current = current.string.prefix;
-        }
-        return current.* == .anonymous;
-    }
-
     fn infer(self: *Checker, expression: *const ExpressionNode) Error!*const ExpressionNode {
         try self.enter();
         defer self.leave();
@@ -810,6 +791,25 @@ pub const Checker = struct {
         });
     }
 };
+
+fn containsName(names: []const *const Name, name: *const Name) bool {
+    for (names) |n| {
+        if (n == name) return true;
+    }
+    return false;
+}
+
+fn nameIs(name: *const Name, parts: []const []const u8) bool {
+    var current = name;
+    var i = parts.len;
+    while (i > 0) {
+        i -= 1;
+        if (current.* != .string) return false;
+        if (!std.mem.eql(u8, current.string.string, parts[i])) return false;
+        current = current.string.prefix;
+    }
+    return current.* == .anonymous;
+}
 
 pub fn check(alloc: Allocator, environment: *const Environment) Error!void {
     var checker = Checker.init(alloc, environment);
