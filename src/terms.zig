@@ -11,7 +11,6 @@ const Name = lean4export.Name;
 const Level = lean4export.Level;
 const ExpressionNode = lean4export.ExpressionNode;
 const Budget = @import("budget.zig");
-const helpers = @import("test_helpers.zig");
 const Levels = @import("levels.zig");
 
 alloc: Allocator,
@@ -121,6 +120,35 @@ pub fn shift(
     };
 }
 
+test shift {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var budget: Budget = .{};
+    var terms: Terms = .{
+        .alloc = arena.allocator(),
+        .budget = &budget,
+        .levels = .{ .alloc = arena.allocator(), .budget = &budget },
+    };
+    // Under one binder, #0 is the binder's variable and #1 is
+    // free: shifting (fun x => #0 #1) by 1 gives (fun x => #0 #2).
+    const x_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "x" } };
+    const prop: ExpressionNode = .{ .sort = &lean4export.zero_level };
+    const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
+    const bound_one: ExpressionNode = .{ .bound_variable = 1 };
+    const applied: ExpressionNode = .{
+        .application = .{ .function = &bound_zero, .argument = &bound_one },
+    };
+    const lambda: ExpressionNode = .{ .lambda = .{
+        .name = &x_name,
+        .type = &prop,
+        .body = &applied,
+        .binder_info = .default,
+    } };
+    const shifted = try terms.shift(&lambda, 1, 0);
+    try std.testing.expectEqual(@as(u64, 0), shifted.lambda.body.application.function.bound_variable);
+    try std.testing.expectEqual(@as(u64, 2), shifted.lambda.body.application.argument.bound_variable);
+}
+
 fn shiftBinder(
     self: *Terms,
     binder: lean4export.Binder,
@@ -175,6 +203,47 @@ pub fn substitute(
     };
 }
 
+test substitute {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var budget: Budget = .{};
+    var terms: Terms = .{
+        .alloc = arena.allocator(),
+        .budget = &budget,
+        .levels = .{ .alloc = arena.allocator(), .budget = &budget },
+    };
+    // Substituting #0 (a free variable) for x in (fun y => x) must
+    // shift it past y: the result is (fun y => #1), not (fun y => #0)
+    // which would mean (fun y => y).
+    const y_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "y" } };
+    const prop: ExpressionNode = .{ .sort = &lean4export.zero_level };
+    const bound_one: ExpressionNode = .{ .bound_variable = 1 };
+    const lambda: ExpressionNode = .{ .lambda = .{
+        .name = &y_name,
+        .type = &prop,
+        .body = &bound_one,
+        .binder_info = .default,
+    } };
+    const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
+    const substituted = try terms.substitute(&lambda, 0, &bound_zero);
+    try std.testing.expectEqual(@as(u64, 1), substituted.lambda.body.bound_variable);
+}
+
+test "substitute moves variables above the index down by one" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var budget: Budget = .{};
+    var terms: Terms = .{
+        .alloc = arena.allocator(),
+        .budget = &budget,
+        .levels = .{ .alloc = arena.allocator(), .budget = &budget },
+    };
+    const bound_two: ExpressionNode = .{ .bound_variable = 2 };
+    const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
+    const substituted = try terms.substitute(&bound_two, 0, &bound_zero);
+    try std.testing.expectEqual(@as(u64, 1), substituted.bound_variable);
+}
+
 fn substituteBinder(
     self: *Terms,
     binder: lean4export.Binder,
@@ -187,62 +256,4 @@ fn substituteBinder(
         .body = try self.substitute(binder.body, index + 1, replacement),
         .binder_info = binder.binder_info,
     };
-}
-
-test "shift leaves bound variables below the cutoff alone" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    var budget: Budget = .{};
-    var terms: Terms = .{
-        .alloc = alloc,
-        .budget = &budget,
-        .levels = .{ .alloc = alloc, .budget = &budget },
-    };
-
-    // Under one binder, #0 is the binder's variable and #1 is free:
-    // shifting by 1 turns (fun x => #0 #1) into (fun x => #0 #2).
-    const x_name = try helpers.name(alloc, "x");
-    const prop = try helpers.sort(alloc, 0);
-    const bound_zero = try helpers.expression(alloc, .{ .bound_variable = 0 });
-    const bound_one = try helpers.expression(alloc, .{ .bound_variable = 1 });
-    const applied = try helpers.expression(alloc, .{
-        .application = .{ .function = bound_zero, .argument = bound_one },
-    });
-    const lambda = try helpers.expression(alloc, .{
-        .lambda = helpers.binder(x_name, prop, applied),
-    });
-    const shifted = try terms.shift(lambda, 1, 0);
-    try std.testing.expectEqual(@as(u64, 0), shifted.lambda.body.application.function.bound_variable);
-    try std.testing.expectEqual(@as(u64, 2), shifted.lambda.body.application.argument.bound_variable);
-}
-
-test "substitute does not capture free variables under a binder" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    var budget: Budget = .{};
-    var terms: Terms = .{
-        .alloc = alloc,
-        .budget = &budget,
-        .levels = .{ .alloc = alloc, .budget = &budget },
-    };
-
-    // Substituting #0 (a free variable) for x in (fun y => x) must
-    // shift it past y: the result is (fun y => #1), not (fun y => #0)
-    // which would mean (fun y => y).
-    const y_name = try helpers.name(alloc, "y");
-    const prop = try helpers.sort(alloc, 0);
-    const bound_one = try helpers.expression(alloc, .{ .bound_variable = 1 });
-    const lambda = try helpers.expression(alloc, .{
-        .lambda = helpers.binder(y_name, prop, bound_one),
-    });
-    const bound_zero = try helpers.expression(alloc, .{ .bound_variable = 0 });
-    const substituted = try terms.substitute(lambda, 0, bound_zero);
-    try std.testing.expectEqual(@as(u64, 1), substituted.lambda.body.bound_variable);
-
-    // Variables above the substituted index move down by one.
-    const bound_two = try helpers.expression(alloc, .{ .bound_variable = 2 });
-    const decremented = try terms.substitute(bound_two, 0, bound_zero);
-    try std.testing.expectEqual(@as(u64, 1), decremented.bound_variable);
 }
