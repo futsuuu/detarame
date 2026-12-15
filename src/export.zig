@@ -1,28 +1,9 @@
-//! lean4export NDJSON -> names, levels, expressions, declarations.
+//! Parse lean4export NDJSON (format 3.1.0) into names, levels,
+//! expressions and declarations.
 //!
-//! The export format (version 3.1.0) is one JSON object per line: a `meta`
-//! header, then Name / Level / Expr definitions carrying explicit indices
-//! (`in` / `il` / `ie`), interleaved with declarations. Indices must be
-//! defined before use and may not be redefined.
-//!
-//! Parsing is typed: `Line` below is the schema, and
-//! `std.json.parseFromSliceLeaky` generates a parser for it at comptime.
-//! Each line is parsed into a scratch arena that is reset per line, then
-//! converted into the node graph; strings without escapes stay as slices
-//! into the input buffer, so `Env` borrows from `src` and must not
-//! outlive it.
-//!
-//! Error discipline, following the Arena scoring (a wrong accept is far
-//! worse than a decline):
-//!   - `error.Invalid`     -> the input is malformed / ill-formed: reject (1)
-//!   - `error.Unsupported` -> well-formed but beyond this checker: decline (2)
-//!
-//! Nodes are arena-allocated tagged unions referenced by pointer. The
-//! export's own indices are translated through hash maps, so a sparse or
-//! huge index in adversarial input cannot force a huge allocation. Names
-//! are interned structurally, so two occurrences of the same name are the
-//! same pointer and name identity is pointer equality; that is what makes
-//! renamed-duplicate declaration collisions detectable.
+//! `Env` borrows from the input buffer and must not outlive it.
+//! `error.Invalid` means the input is malformed or ill-formed;
+//! `error.Unsupported` means it is well-formed but beyond this checker.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -59,8 +40,8 @@ pub const Binder = struct {
 };
 
 pub const Expr = union(enum) {
-    /// de Bruijn index. Wider than the export's u32 because shifting a
-    /// term under binders can push an index past the exported range.
+    // Wider than the export's u32: shifting a term under binders can
+    // push an index past the exported range.
     bvar: u64,
     sort: *const Level,
     @"const": struct {
@@ -174,12 +155,6 @@ pub const Env = struct {
     }
 };
 
-// -- export schema --------------------------------------------------------
-//
-// One struct per line shape. `hints` and `mdata.data` are the only fields
-// without a fixed shape (string-or-object, and arbitrary metadata), so
-// they stay as `std.json.Value` and are validated by hand.
-
 const Safety = enum { unsafe, safe, partial };
 
 const NameStr = struct { pre: u32, str: []const u8 };
@@ -285,10 +260,12 @@ const Meta = struct {
     lean: struct { githash: []const u8, version: []const u8 },
 };
 
-/// A whole export line: an index field (`in`/`il`/`ie`) plus exactly one
-/// payload, or a declaration / meta payload alone. Field order is roughly
-/// by frequency in real exports, because std.json dispatches struct
-/// fields by linear scan in declaration order.
+// The schema for one export line: an index field (`in`/`il`/`ie`) plus
+// exactly one payload, or a declaration / meta payload alone. `hints`
+// and `mdata.data` have no fixed shape, so they stay as `std.json.Value`
+// and are validated by hand. Field order is roughly by frequency in
+// real exports, because std.json dispatches struct fields by linear
+// scan in declaration order.
 const Line = struct {
     ie: ?u32 = null,
     app: ?App = null,
@@ -332,10 +309,8 @@ const Line = struct {
     }
 };
 
-// -- builder ---------------------------------------------------------------
-
-/// Hash/equality for name interning. Prefixes are already interned when a
-/// name is built, so comparing them by pointer is structural equality.
+// Hash/equality for name interning. Prefixes are already interned when
+// a name is built, so comparing them by pointer is structural equality.
 const NameContext = struct {
     pub fn hash(_: NameContext, name: Name) u64 {
         var hasher = std.hash.Wyhash.init(0);
@@ -369,6 +344,9 @@ const Builder = struct {
     alloc: Allocator,
     src: []const u8,
 
+    // The export's indices are translated through maps, so a sparse or
+    // huge index cannot force a huge allocation. Indices must be
+    // defined before use and may not be redefined.
     name_index: std.AutoHashMap(u32, *const Name),
     level_index: std.AutoHashMap(u32, *const Level),
     expr_index: std.AutoHashMap(u32, *const Expr),
@@ -401,6 +379,9 @@ const Builder = struct {
         try self.levels.append(self.alloc, &zero_level);
     }
 
+    // Names are interned structurally, so name identity is pointer
+    // equality. That is what makes renamed-duplicate declaration
+    // collisions detectable in declareName.
     fn internName(self: *Builder, name: Name) Error!*const Name {
         const gop = try self.interned_names.getOrPut(name);
         if (!gop.found_existing) {
@@ -424,8 +405,8 @@ const Builder = struct {
         return node;
     }
 
-    /// Strings parsed without escapes borrow from `src`; escaped ones
-    /// live in the per-line scratch arena and must be copied out.
+    // Strings parsed without escapes borrow from `src`; escaped ones
+    // live in the per-line scratch arena and must be copied out.
     fn keepStr(self: *Builder, s: []const u8) Error![]const u8 {
         const base = @intFromPtr(self.src.ptr);
         const p = @intFromPtr(s.ptr);
@@ -457,7 +438,7 @@ const Builder = struct {
         for (idxs, params) |idx, *param| param.* = try self.nameRef(idx);
         for (params, 0..) |p, i| {
             for (params[i + 1 ..]) |q| {
-                if (p == q) return error.Invalid; // duplicate universe parameter
+                if (p == q) return error.Invalid;
             }
         }
         return params;
@@ -466,10 +447,8 @@ const Builder = struct {
     fn declareName(self: *Builder, name: *const Name) Error!void {
         if (name.* == .anonymous) return error.Invalid;
         const gop = try self.declared.getOrPut(name);
-        if (gop.found_existing) return error.Invalid; // name collision
+        if (gop.found_existing) return error.Invalid;
     }
-
-    // -- names -------------------------------------------------------------
 
     fn addName(self: *Builder, idx: u32, line: *const Line) Error!void {
         if (self.name_index.contains(idx)) return error.Invalid;
@@ -490,8 +469,6 @@ const Builder = struct {
         try self.names.append(self.alloc, name);
         try self.name_index.put(idx, name);
     }
-
-    // -- levels ------------------------------------------------------------
 
     fn addLevel(self: *Builder, idx: u32, line: *const Line) Error!void {
         if (self.level_index.contains(idx)) return error.Invalid;
@@ -518,8 +495,6 @@ const Builder = struct {
         try self.levels.append(self.alloc, level);
         try self.level_index.put(idx, level);
     }
-
-    // -- expressions ---------------------------------------------------------
 
     fn addExpr(self: *Builder, idx: u32, line: *const Line) Error!void {
         if (self.expr_index.contains(idx)) return error.Invalid;
@@ -586,11 +561,8 @@ const Builder = struct {
         };
     }
 
-    // -- declarations --------------------------------------------------------
-
-    /// The parts every simple declaration shares, validated in one place:
-    /// the name must be fresh, level parameters must not repeat, and all
-    /// referenced indices must exist.
+    // The parts every simple declaration shares, validated in one
+    // place: fresh name, no repeated level parameters, existing indices.
     const DeclHead = struct {
         name: *const Name,
         level_params: []const *const Name,
@@ -730,10 +702,10 @@ const Builder = struct {
     }
 };
 
-/// The two `std.json.Value` fields (`hints`, `mdata.data`) are parsed
-/// recursively by std.json, so a deeply nested value there could overflow
-/// the stack. Lines containing them get a bracket-depth pre-scan; every
-/// other line's nesting is bounded by the schema itself.
+// The two `std.json.Value` fields (`hints`, `mdata.data`) are parsed
+// recursively by std.json, so a deeply nested value there could
+// overflow the stack. Lines containing them get a bracket-depth
+// pre-scan; every other line's nesting is bounded by the schema.
 fn checkValueDepth(line: []const u8) Error!void {
     if (std.mem.indexOf(u8, line, "\"hints\"") == null and
         std.mem.indexOf(u8, line, "\"mdata\"") == null) return;
@@ -763,6 +735,9 @@ fn checkValueDepth(line: []const u8) Error!void {
     }
 }
 
+// Parsing is typed: `Line` is the schema and std.json generates the
+// parser at comptime. Each line is parsed into a scratch arena reset
+// per line, then converted into the node graph.
 pub fn parse(alloc: Allocator, src: []const u8) Error!Env {
     var b = Builder.init(alloc, src);
     try b.seedPredefined();
