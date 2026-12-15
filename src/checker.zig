@@ -12,19 +12,33 @@
 //! not checked, and safe declarations may not reference them.
 
 const std = @import("std");
+
 const Allocator = std.mem.Allocator;
+
 const lean4export = @import("lean4export.zig");
+
 const Environment = @import("environment.zig");
+
 const Name = Environment.Name;
+
 const Level = Environment.Level;
+
 const ExpressionNode = Environment.ExpressionNode;
+
 const anonymous_name = Environment.anonymous_name;
+
 const zero_level = Environment.zero_level;
+
 const Binder = Environment.Binder;
+
 const DeclarationKind = Environment.DeclarationKind;
+
 const Declaration = Environment.Declaration;
+
 const Budget = @import("budget.zig");
+
 const Levels = @import("levels.zig");
+
 const Terms = @import("terms.zig");
 
 /// Errors while checking. `check` maps `OutOfBudget` to
@@ -81,171 +95,277 @@ pub const Checker = struct {
         };
     }
 
-    fn weakHeadNormalForm(self: *Checker, expression: *const ExpressionNode) Error!*const ExpressionNode {
+    pub fn checkEnvironment(self: *Checker, environment: *const Environment) Error!void {
+        for (environment.declarations) |declaration| {
+            try self.checkDeclaration(declaration);
+        }
+    }
+
+    fn checkDeclaration(self: *Checker, declaration: Declaration) Error!void {
+        const info: DeclarationInfo = switch (declaration) {
+            .axiom => |payload| .{
+                .kind = .axiom,
+                .level_parameters = payload.level_parameters,
+                .type = payload.type,
+                .value = null,
+                .is_unsafe = payload.is_unsafe,
+            },
+            .definition => |payload| blk: {
+                if (payload.mutual_group_size > 1) return error.Unsupported;
+                break :blk .{
+                    .kind = .definition,
+                    .level_parameters = payload.level_parameters,
+                    .type = payload.type,
+                    .value = payload.value,
+                    .is_unsafe = payload.is_unsafe,
+                };
+            },
+            .theorem => |payload| blk: {
+                if (payload.mutual_group_size > 1) return error.Unsupported;
+                break :blk .{
+                    .kind = .theorem,
+                    .level_parameters = payload.level_parameters,
+                    .type = payload.type,
+                    .value = payload.value,
+                    .is_unsafe = false,
+                };
+            },
+            .@"opaque" => |payload| blk: {
+                if (payload.mutual_group_size > 1) return error.Unsupported;
+                break :blk .{
+                    .kind = .@"opaque",
+                    .level_parameters = payload.level_parameters,
+                    .type = payload.type,
+                    .value = payload.value,
+                    .is_unsafe = payload.is_unsafe,
+                };
+            },
+            .quotient, .inductive => return error.Unsupported,
+        };
+
+        var visited: std.AutoHashMap(*const ExpressionNode, void) = .init(self.alloc);
+        try self.checkSupported(info.type, &visited);
+
+        self.current_unsafe = info.is_unsafe;
+        defer self.current_unsafe = false;
+
+        const type_sort = try self.inferSort(info.type);
+        if (info.kind == .theorem and
+            !try self.levels.definitionallyEqual(type_sort, &zero_level))
+            return error.Invalid;
+
+        var value: ?*const ExpressionNode = null;
+        if (info.value) |value_expression| {
+            if (info.is_unsafe) {
+                // Recorded but not checked, and safe declarations may
+                // not reference it. Its value is never unfolded.
+            } else {
+                value = value_expression;
+                try self.checkSupported(value_expression, &visited);
+                try self.checkLevelParametersDeclared(
+                    info.level_parameters,
+                    &.{ info.type, value_expression },
+                );
+                try self.check(value_expression, info.type);
+            }
+        } else {
+            try self.checkLevelParametersDeclared(info.level_parameters, &.{info.type});
+        }
+
+        try self.declarations.put(declaration.name(), .{
+            .kind = info.kind,
+            .level_parameters = info.level_parameters,
+            .type = info.type,
+            .value = value,
+            .is_unsafe = info.is_unsafe,
+        });
+    }
+
+    fn check(self: *Checker, expression: *const ExpressionNode, expected: *const ExpressionNode) Error!void {
+        const actual = try self.infer(expression);
+        if (!try self.definitionallyEqual(actual, expected)) return error.Invalid;
+    }
+
+    fn infer(self: *Checker, expression: *const ExpressionNode) Error!*const ExpressionNode {
         try self.budget.enter();
         defer self.budget.leave();
         return switch (expression.*) {
-            .application => |application| blk: {
-                const function = try self.weakHeadNormalForm(application.function);
-                if (function.* == .lambda) {
-                    break :blk try self.weakHeadNormalForm(try self.terms.substitute(function.lambda.body, 0, application.argument));
-                }
-                break :blk if (function == application.function)
-                    expression
-                else
-                    try self.terms.create(.{ .application = .{ .function = function, .argument = application.argument } });
+            .bound_variable => |index| blk: {
+                if (index >= self.context.items.len) return error.Invalid;
+                const y_type = self.context.items[self.context.items.len - 1 - @as(usize, @intCast(index))];
+                break :blk try self.terms.shift(y_type, @intCast(index + 1), 0);
             },
-            .let => |let_expression| if (!let_expression.non_dependent)
-                try self.weakHeadNormalForm(try self.terms.substitute(let_expression.body, 0, let_expression.value))
-            else
-                expression,
+            .sort => |level| try self.terms.create(.{
+                .sort = try self.levels.create(.{ .successor = level }),
+            }),
             .constant => |constant| blk: {
-                const info = self.declarations.get(constant.name) orelse break :blk expression;
-                if (info.kind != .definition) break :blk expression;
-                const value = info.value orelse break :blk expression;
-                if (constant.levels.len != info.level_parameters.len) break :blk expression;
-                const instantiated = try self.terms.substituteLevels(
-                    value,
+                // native_decide support is declined.
+                if (constant.name.is(&.{ "Lean", "trustCompiler" }) or
+                    constant.name.is(&.{ "Lean", "ofReduceBool" }))
+                    return error.Unsupported;
+                const info = self.declarations.get(constant.name) orelse
+                    return error.Invalid;
+                if (info.is_unsafe and !self.current_unsafe)
+                    return error.Invalid;
+                if (constant.levels.len != info.level_parameters.len)
+                    return error.Invalid;
+                break :blk try self.terms.substituteLevels(
+                    info.type,
                     info.level_parameters,
                     constant.levels,
                 );
-                break :blk try self.weakHeadNormalForm(instantiated);
             },
-            else => expression,
+            .application => |application| blk: {
+                const function_type = try self.weakHeadNormalForm(try self.infer(application.function));
+                if (function_type.* != .forall) return error.Invalid;
+                try self.check(application.argument, function_type.forall.type);
+                break :blk try self.terms.substitute(function_type.forall.body, 0, application.argument);
+            },
+            .lambda => |binder| blk: {
+                try self.checkIsSort(binder.type);
+                try self.context.append(self.alloc, binder.type);
+                defer _ = self.context.pop();
+                const body_type = try self.infer(binder.body);
+                break :blk try self.terms.create(.{ .forall = .{
+                    .name = binder.name,
+                    .type = binder.type,
+                    .body = body_type,
+                    .binder_info = binder.binder_info,
+                } });
+            },
+            .forall => |binder| blk: {
+                const domain_sort = try self.inferSort(binder.type);
+                try self.context.append(self.alloc, binder.type);
+                defer _ = self.context.pop();
+                const body_sort = try self.inferSort(binder.body);
+                break :blk try self.terms.create(.{ .sort = try self.levels.create(.{
+                    .imax = .{ .lhs = domain_sort, .rhs = body_sort },
+                }) });
+            },
+            .let => |let_expression| blk: {
+                try self.checkIsSort(let_expression.type);
+                try self.check(let_expression.value, let_expression.type);
+                try self.context.append(self.alloc, let_expression.type);
+                defer _ = self.context.pop();
+                const body_type = try self.infer(let_expression.body);
+                break :blk try self.terms.substitute(body_type, 0, let_expression.value);
+            },
+            .projection, .natural_literal, .string_literal => return error.Unsupported,
         };
     }
 
-    test weakHeadNormalForm {
+    test infer {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var checker = try Checker.init(arena.allocator());
-        const x_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "x" } };
-        const a_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "a" } };
+        const p_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "p" } };
+        const h_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "h" } };
         const prop: ExpressionNode = .{ .sort = &zero_level };
-        const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
-        const identity: ExpressionNode = .{ .lambda = .{
-            .name = &x_name,
-            .type = &prop,
-            .body = &bound_zero,
-            .binder_info = .default,
-        } };
-        const a: ExpressionNode = .{ .constant = .{ .name = &a_name, .levels = &.{} } };
-        // (fun x => x) a reduces to a.
-        const applied: ExpressionNode = .{
-            .application = .{ .function = &identity, .argument = &a },
-        };
-        try std.testing.expectEqual(&a, try checker.weakHeadNormalForm(&applied));
-    }
-
-    test "weakHeadNormalForm zeta-reduces a let" {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        var checker = try Checker.init(arena.allocator());
-        const x_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "x" } };
-        const a_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "a" } };
-        const prop: ExpressionNode = .{ .sort = &zero_level };
-        const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
-        const a: ExpressionNode = .{ .constant = .{ .name = &a_name, .levels = &.{} } };
-        // let x : Prop := a; x reduces to a.
-        const let_expression: ExpressionNode = .{ .let = .{
-            .name = &x_name,
-            .type = &prop,
-            .value = &a,
-            .body = &bound_zero,
-            .non_dependent = false,
-        } };
-        try std.testing.expectEqual(&a, try checker.weakHeadNormalForm(&let_expression));
-    }
-
-    test "weakHeadNormalForm leaves a non-dependent let alone" {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        var checker = try Checker.init(arena.allocator());
-        const x_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "x" } };
-        const a_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "a" } };
-        const prop: ExpressionNode = .{ .sort = &zero_level };
-        const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
-        const a: ExpressionNode = .{ .constant = .{ .name = &a_name, .levels = &.{} } };
-        const let_expression: ExpressionNode = .{ .let = .{
-            .name = &x_name,
-            .type = &prop,
-            .value = &a,
-            .body = &bound_zero,
-            .non_dependent = true,
-        } };
-        try std.testing.expectEqual(&let_expression, try checker.weakHeadNormalForm(&let_expression));
-    }
-
-    test "weakHeadNormalForm unfolds a definition" {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        var checker = try Checker.init(arena.allocator());
-        const decl_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "answer" } };
-        const prop: ExpressionNode = .{ .sort = &zero_level };
-        // definition answer : Prop := Prop
-        try checker.declarations.put(&decl_name, .{
-            .kind = .definition,
-            .level_parameters = &.{},
-            .type = &prop,
-            .value = &prop,
-            .is_unsafe = false,
-        });
-        const constant: ExpressionNode = .{ .constant = .{ .name = &decl_name, .levels = &.{} } };
-        try std.testing.expectEqual(&prop, try checker.weakHeadNormalForm(&constant));
-    }
-
-    test "weakHeadNormalForm does not unfold an axiom" {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        var checker = try Checker.init(arena.allocator());
-        const decl_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "assumed" } };
-        const prop: ExpressionNode = .{ .sort = &zero_level };
-        // axiom assumed : Prop := Prop
-        try checker.declarations.put(&decl_name, .{
+        // axiom p : Prop. (h : p) -> p is a proposition.
+        const p: ExpressionNode = .{ .constant = .{ .name = &p_name, .levels = &.{} } };
+        try checker.declarations.put(&p_name, .{
             .kind = .axiom,
             .level_parameters = &.{},
             .type = &prop,
-            .value = &prop,
+            .value = null,
             .is_unsafe = false,
         });
-        const constant: ExpressionNode = .{ .constant = .{ .name = &decl_name, .levels = &.{} } };
-        try std.testing.expectEqual(&constant, try checker.weakHeadNormalForm(&constant));
+        const pi: ExpressionNode = .{ .forall = .{
+            .name = &h_name,
+            .type = &p,
+            .body = &p,
+            .binder_info = .default,
+        } };
+        try std.testing.expect(try checker.definitionallyEqual(try checker.infer(&pi), &prop));
     }
 
-    test "weakHeadNormalForm does not unfold a theorem" {
+    test "infer: Sort u lives in Sort (u + 1)" {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var checker = try Checker.init(arena.allocator());
-        const decl_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "proved" } };
         const prop: ExpressionNode = .{ .sort = &zero_level };
-        // theorem proved : Prop := Prop
-        try checker.declarations.put(&decl_name, .{
-            .kind = .theorem,
-            .level_parameters = &.{},
-            .type = &prop,
-            .value = &prop,
-            .is_unsafe = false,
-        });
-        const constant: ExpressionNode = .{ .constant = .{ .name = &decl_name, .levels = &.{} } };
-        try std.testing.expectEqual(&constant, try checker.weakHeadNormalForm(&constant));
+        const one: Level = .{ .successor = &zero_level };
+        const type_zero: ExpressionNode = .{ .sort = &one };
+        // Prop : Type 0
+        try std.testing.expect(try checker.definitionallyEqual(try checker.infer(&prop), &type_zero));
     }
 
-    test "weakHeadNormalForm does not unfold an opaque" {
+    test "infer instantiates a constant's universe levels" {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var checker = try Checker.init(arena.allocator());
-        const decl_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "hidden" } };
-        const prop: ExpressionNode = .{ .sort = &zero_level };
-        // opaque hidden : Prop := Prop
-        try checker.declarations.put(&decl_name, .{
-            .kind = .@"opaque",
-            .level_parameters = &.{},
-            .type = &prop,
-            .value = &prop,
+        const u_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "u" } };
+        const x_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "x" } };
+        const id_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "id" } };
+        // axiom id.{u} : Sort u -> Sort u. id.{1} : Type 0 -> Type 0.
+        const u: Level = .{ .parameter = &u_name };
+        const sort_u: ExpressionNode = .{ .sort = &u };
+        const id_type: ExpressionNode = .{ .forall = .{
+            .name = &x_name,
+            .type = &sort_u,
+            .body = &sort_u,
+            .binder_info = .default,
+        } };
+        try checker.declarations.put(&id_name, .{
+            .kind = .axiom,
+            .level_parameters = &.{&u_name},
+            .type = &id_type,
+            .value = null,
             .is_unsafe = false,
         });
-        const constant: ExpressionNode = .{ .constant = .{ .name = &decl_name, .levels = &.{} } };
-        try std.testing.expectEqual(&constant, try checker.weakHeadNormalForm(&constant));
+        const one: Level = .{ .successor = &zero_level };
+        const id_at_one: ExpressionNode = .{ .constant = .{
+            .name = &id_name,
+            .levels = &.{&one},
+        } };
+        const type_zero: ExpressionNode = .{ .sort = &one };
+        const expected: ExpressionNode = .{ .forall = .{
+            .name = &x_name,
+            .type = &type_zero,
+            .body = &type_zero,
+            .binder_info = .default,
+        } };
+        try std.testing.expect(try checker.definitionallyEqual(try checker.infer(&id_at_one), &expected));
+    }
+
+    test "infer rejects a constant with the wrong number of universe levels" {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var checker = try Checker.init(arena.allocator());
+        const u_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "u" } };
+        const x_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "x" } };
+        const id_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "id" } };
+        // axiom id.{u} : Sort u -> Sort u, used without levels.
+        const u: Level = .{ .parameter = &u_name };
+        const sort_u: ExpressionNode = .{ .sort = &u };
+        const id_type: ExpressionNode = .{ .forall = .{
+            .name = &x_name,
+            .type = &sort_u,
+            .body = &sort_u,
+            .binder_info = .default,
+        } };
+        try checker.declarations.put(&id_name, .{
+            .kind = .axiom,
+            .level_parameters = &.{&u_name},
+            .type = &id_type,
+            .value = null,
+            .is_unsafe = false,
+        });
+        const id_without_levels: ExpressionNode = .{ .constant = .{
+            .name = &id_name,
+            .levels = &.{},
+        } };
+        try std.testing.expectError(error.Invalid, checker.infer(&id_without_levels));
+    }
+
+    fn inferSort(self: *Checker, expression: *const ExpressionNode) Error!*const Level {
+        const y_type = try self.weakHeadNormalForm(try self.infer(expression));
+        if (y_type.* != .sort) return error.Invalid;
+        return y_type.sort;
+    }
+
+    fn checkIsSort(self: *Checker, expression: *const ExpressionNode) Error!void {
+        _ = try self.inferSort(expression);
     }
 
     fn definitionallyEqual(self: *Checker, x: *const ExpressionNode, y: *const ExpressionNode) Error!bool {
@@ -431,191 +551,171 @@ pub const Checker = struct {
         try std.testing.expect(!try checker.definitionallyEqual(&a, &b));
     }
 
-    fn infer(self: *Checker, expression: *const ExpressionNode) Error!*const ExpressionNode {
+    fn weakHeadNormalForm(self: *Checker, expression: *const ExpressionNode) Error!*const ExpressionNode {
         try self.budget.enter();
         defer self.budget.leave();
         return switch (expression.*) {
-            .bound_variable => |index| blk: {
-                if (index >= self.context.items.len) return error.Invalid;
-                const y_type = self.context.items[self.context.items.len - 1 - @as(usize, @intCast(index))];
-                break :blk try self.terms.shift(y_type, @intCast(index + 1), 0);
+            .application => |application| blk: {
+                const function = try self.weakHeadNormalForm(application.function);
+                if (function.* == .lambda) {
+                    break :blk try self.weakHeadNormalForm(try self.terms.substitute(function.lambda.body, 0, application.argument));
+                }
+                break :blk if (function == application.function)
+                    expression
+                else
+                    try self.terms.create(.{ .application = .{ .function = function, .argument = application.argument } });
             },
-            .sort => |level| try self.terms.create(.{
-                .sort = try self.levels.create(.{ .successor = level }),
-            }),
+            .let => |let_expression| if (!let_expression.non_dependent)
+                try self.weakHeadNormalForm(try self.terms.substitute(let_expression.body, 0, let_expression.value))
+            else
+                expression,
             .constant => |constant| blk: {
-                // native_decide support is declined.
-                if (constant.name.is(&.{ "Lean", "trustCompiler" }) or
-                    constant.name.is(&.{ "Lean", "ofReduceBool" }))
-                    return error.Unsupported;
-                const info = self.declarations.get(constant.name) orelse
-                    return error.Invalid;
-                if (info.is_unsafe and !self.current_unsafe)
-                    return error.Invalid;
-                if (constant.levels.len != info.level_parameters.len)
-                    return error.Invalid;
-                break :blk try self.terms.substituteLevels(
-                    info.type,
+                const info = self.declarations.get(constant.name) orelse break :blk expression;
+                if (info.kind != .definition) break :blk expression;
+                const value = info.value orelse break :blk expression;
+                if (constant.levels.len != info.level_parameters.len) break :blk expression;
+                const instantiated = try self.terms.substituteLevels(
+                    value,
                     info.level_parameters,
                     constant.levels,
                 );
+                break :blk try self.weakHeadNormalForm(instantiated);
             },
-            .application => |application| blk: {
-                const function_type = try self.weakHeadNormalForm(try self.infer(application.function));
-                if (function_type.* != .forall) return error.Invalid;
-                try self.check(application.argument, function_type.forall.type);
-                break :blk try self.terms.substitute(function_type.forall.body, 0, application.argument);
-            },
-            .lambda => |binder| blk: {
-                try self.checkIsSort(binder.type);
-                try self.context.append(self.alloc, binder.type);
-                defer _ = self.context.pop();
-                const body_type = try self.infer(binder.body);
-                break :blk try self.terms.create(.{ .forall = .{
-                    .name = binder.name,
-                    .type = binder.type,
-                    .body = body_type,
-                    .binder_info = binder.binder_info,
-                } });
-            },
-            .forall => |binder| blk: {
-                const domain_sort = try self.inferSort(binder.type);
-                try self.context.append(self.alloc, binder.type);
-                defer _ = self.context.pop();
-                const body_sort = try self.inferSort(binder.body);
-                break :blk try self.terms.create(.{ .sort = try self.levels.create(.{
-                    .imax = .{ .lhs = domain_sort, .rhs = body_sort },
-                }) });
-            },
-            .let => |let_expression| blk: {
-                try self.checkIsSort(let_expression.type);
-                try self.check(let_expression.value, let_expression.type);
-                try self.context.append(self.alloc, let_expression.type);
-                defer _ = self.context.pop();
-                const body_type = try self.infer(let_expression.body);
-                break :blk try self.terms.substitute(body_type, 0, let_expression.value);
-            },
-            .projection, .natural_literal, .string_literal => return error.Unsupported,
+            else => expression,
         };
     }
 
-    test infer {
+    test weakHeadNormalForm {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var checker = try Checker.init(arena.allocator());
-        const p_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "p" } };
-        const h_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "h" } };
+        const x_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "x" } };
+        const a_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "a" } };
         const prop: ExpressionNode = .{ .sort = &zero_level };
-        // axiom p : Prop. (h : p) -> p is a proposition.
-        const p: ExpressionNode = .{ .constant = .{ .name = &p_name, .levels = &.{} } };
-        try checker.declarations.put(&p_name, .{
+        const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
+        const identity: ExpressionNode = .{ .lambda = .{
+            .name = &x_name,
+            .type = &prop,
+            .body = &bound_zero,
+            .binder_info = .default,
+        } };
+        const a: ExpressionNode = .{ .constant = .{ .name = &a_name, .levels = &.{} } };
+        // (fun x => x) a reduces to a.
+        const applied: ExpressionNode = .{
+            .application = .{ .function = &identity, .argument = &a },
+        };
+        try std.testing.expectEqual(&a, try checker.weakHeadNormalForm(&applied));
+    }
+
+    test "weakHeadNormalForm zeta-reduces a let" {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var checker = try Checker.init(arena.allocator());
+        const x_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "x" } };
+        const a_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "a" } };
+        const prop: ExpressionNode = .{ .sort = &zero_level };
+        const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
+        const a: ExpressionNode = .{ .constant = .{ .name = &a_name, .levels = &.{} } };
+        // let x : Prop := a; x reduces to a.
+        const let_expression: ExpressionNode = .{ .let = .{
+            .name = &x_name,
+            .type = &prop,
+            .value = &a,
+            .body = &bound_zero,
+            .non_dependent = false,
+        } };
+        try std.testing.expectEqual(&a, try checker.weakHeadNormalForm(&let_expression));
+    }
+
+    test "weakHeadNormalForm leaves a non-dependent let alone" {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var checker = try Checker.init(arena.allocator());
+        const x_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "x" } };
+        const a_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "a" } };
+        const prop: ExpressionNode = .{ .sort = &zero_level };
+        const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
+        const a: ExpressionNode = .{ .constant = .{ .name = &a_name, .levels = &.{} } };
+        const let_expression: ExpressionNode = .{ .let = .{
+            .name = &x_name,
+            .type = &prop,
+            .value = &a,
+            .body = &bound_zero,
+            .non_dependent = true,
+        } };
+        try std.testing.expectEqual(&let_expression, try checker.weakHeadNormalForm(&let_expression));
+    }
+
+    test "weakHeadNormalForm unfolds a definition" {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var checker = try Checker.init(arena.allocator());
+        const decl_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "answer" } };
+        const prop: ExpressionNode = .{ .sort = &zero_level };
+        // definition answer : Prop := Prop
+        try checker.declarations.put(&decl_name, .{
+            .kind = .definition,
+            .level_parameters = &.{},
+            .type = &prop,
+            .value = &prop,
+            .is_unsafe = false,
+        });
+        const constant: ExpressionNode = .{ .constant = .{ .name = &decl_name, .levels = &.{} } };
+        try std.testing.expectEqual(&prop, try checker.weakHeadNormalForm(&constant));
+    }
+
+    test "weakHeadNormalForm does not unfold an axiom" {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var checker = try Checker.init(arena.allocator());
+        const decl_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "assumed" } };
+        const prop: ExpressionNode = .{ .sort = &zero_level };
+        // axiom assumed : Prop := Prop
+        try checker.declarations.put(&decl_name, .{
             .kind = .axiom,
             .level_parameters = &.{},
             .type = &prop,
-            .value = null,
+            .value = &prop,
             .is_unsafe = false,
         });
-        const pi: ExpressionNode = .{ .forall = .{
-            .name = &h_name,
-            .type = &p,
-            .body = &p,
-            .binder_info = .default,
-        } };
-        try std.testing.expect(try checker.definitionallyEqual(try checker.infer(&pi), &prop));
+        const constant: ExpressionNode = .{ .constant = .{ .name = &decl_name, .levels = &.{} } };
+        try std.testing.expectEqual(&constant, try checker.weakHeadNormalForm(&constant));
     }
 
-    test "infer: Sort u lives in Sort (u + 1)" {
+    test "weakHeadNormalForm does not unfold a theorem" {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var checker = try Checker.init(arena.allocator());
+        const decl_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "proved" } };
         const prop: ExpressionNode = .{ .sort = &zero_level };
-        const one: Level = .{ .successor = &zero_level };
-        const type_zero: ExpressionNode = .{ .sort = &one };
-        // Prop : Type 0
-        try std.testing.expect(try checker.definitionallyEqual(try checker.infer(&prop), &type_zero));
+        // theorem proved : Prop := Prop
+        try checker.declarations.put(&decl_name, .{
+            .kind = .theorem,
+            .level_parameters = &.{},
+            .type = &prop,
+            .value = &prop,
+            .is_unsafe = false,
+        });
+        const constant: ExpressionNode = .{ .constant = .{ .name = &decl_name, .levels = &.{} } };
+        try std.testing.expectEqual(&constant, try checker.weakHeadNormalForm(&constant));
     }
 
-    test "infer instantiates a constant's universe levels" {
+    test "weakHeadNormalForm does not unfold an opaque" {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var checker = try Checker.init(arena.allocator());
-        const u_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "u" } };
-        const x_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "x" } };
-        const id_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "id" } };
-        // axiom id.{u} : Sort u -> Sort u. id.{1} : Type 0 -> Type 0.
-        const u: Level = .{ .parameter = &u_name };
-        const sort_u: ExpressionNode = .{ .sort = &u };
-        const id_type: ExpressionNode = .{ .forall = .{
-            .name = &x_name,
-            .type = &sort_u,
-            .body = &sort_u,
-            .binder_info = .default,
-        } };
-        try checker.declarations.put(&id_name, .{
-            .kind = .axiom,
-            .level_parameters = &.{&u_name},
-            .type = &id_type,
-            .value = null,
+        const decl_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "hidden" } };
+        const prop: ExpressionNode = .{ .sort = &zero_level };
+        // opaque hidden : Prop := Prop
+        try checker.declarations.put(&decl_name, .{
+            .kind = .@"opaque",
+            .level_parameters = &.{},
+            .type = &prop,
+            .value = &prop,
             .is_unsafe = false,
         });
-        const one: Level = .{ .successor = &zero_level };
-        const id_at_one: ExpressionNode = .{ .constant = .{
-            .name = &id_name,
-            .levels = &.{&one},
-        } };
-        const type_zero: ExpressionNode = .{ .sort = &one };
-        const expected: ExpressionNode = .{ .forall = .{
-            .name = &x_name,
-            .type = &type_zero,
-            .body = &type_zero,
-            .binder_info = .default,
-        } };
-        try std.testing.expect(try checker.definitionallyEqual(try checker.infer(&id_at_one), &expected));
-    }
-
-    test "infer rejects a constant with the wrong number of universe levels" {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        var checker = try Checker.init(arena.allocator());
-        const u_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "u" } };
-        const x_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "x" } };
-        const id_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "id" } };
-        // axiom id.{u} : Sort u -> Sort u, used without levels.
-        const u: Level = .{ .parameter = &u_name };
-        const sort_u: ExpressionNode = .{ .sort = &u };
-        const id_type: ExpressionNode = .{ .forall = .{
-            .name = &x_name,
-            .type = &sort_u,
-            .body = &sort_u,
-            .binder_info = .default,
-        } };
-        try checker.declarations.put(&id_name, .{
-            .kind = .axiom,
-            .level_parameters = &.{&u_name},
-            .type = &id_type,
-            .value = null,
-            .is_unsafe = false,
-        });
-        const id_without_levels: ExpressionNode = .{ .constant = .{
-            .name = &id_name,
-            .levels = &.{},
-        } };
-        try std.testing.expectError(error.Invalid, checker.infer(&id_without_levels));
-    }
-
-    fn inferSort(self: *Checker, expression: *const ExpressionNode) Error!*const Level {
-        const y_type = try self.weakHeadNormalForm(try self.infer(expression));
-        if (y_type.* != .sort) return error.Invalid;
-        return y_type.sort;
-    }
-
-    fn checkIsSort(self: *Checker, expression: *const ExpressionNode) Error!void {
-        _ = try self.inferSort(expression);
-    }
-
-    fn check(self: *Checker, expression: *const ExpressionNode, expected: *const ExpressionNode) Error!void {
-        const actual = try self.infer(expression);
-        if (!try self.definitionallyEqual(actual, expected)) return error.Invalid;
+        const constant: ExpressionNode = .{ .constant = .{ .name = &decl_name, .levels = &.{} } };
+        try std.testing.expectEqual(&constant, try checker.weakHeadNormalForm(&constant));
     }
 
     // Decline expressions outside the supported fragment wherever
@@ -723,92 +823,6 @@ pub const Checker = struct {
         for (used.items) |parameter| {
             if (!Levels.containsName(level_parameters, parameter)) return error.Invalid;
         }
-    }
-
-    pub fn checkEnvironment(self: *Checker, environment: *const Environment) Error!void {
-        for (environment.declarations) |declaration| {
-            try self.checkDeclaration(declaration);
-        }
-    }
-
-    fn checkDeclaration(self: *Checker, declaration: Declaration) Error!void {
-        const info: DeclarationInfo = switch (declaration) {
-            .axiom => |payload| .{
-                .kind = .axiom,
-                .level_parameters = payload.level_parameters,
-                .type = payload.type,
-                .value = null,
-                .is_unsafe = payload.is_unsafe,
-            },
-            .definition => |payload| blk: {
-                if (payload.mutual_group_size > 1) return error.Unsupported;
-                break :blk .{
-                    .kind = .definition,
-                    .level_parameters = payload.level_parameters,
-                    .type = payload.type,
-                    .value = payload.value,
-                    .is_unsafe = payload.is_unsafe,
-                };
-            },
-            .theorem => |payload| blk: {
-                if (payload.mutual_group_size > 1) return error.Unsupported;
-                break :blk .{
-                    .kind = .theorem,
-                    .level_parameters = payload.level_parameters,
-                    .type = payload.type,
-                    .value = payload.value,
-                    .is_unsafe = false,
-                };
-            },
-            .@"opaque" => |payload| blk: {
-                if (payload.mutual_group_size > 1) return error.Unsupported;
-                break :blk .{
-                    .kind = .@"opaque",
-                    .level_parameters = payload.level_parameters,
-                    .type = payload.type,
-                    .value = payload.value,
-                    .is_unsafe = payload.is_unsafe,
-                };
-            },
-            .quotient, .inductive => return error.Unsupported,
-        };
-
-        var visited: std.AutoHashMap(*const ExpressionNode, void) = .init(self.alloc);
-        try self.checkSupported(info.type, &visited);
-
-        self.current_unsafe = info.is_unsafe;
-        defer self.current_unsafe = false;
-
-        const type_sort = try self.inferSort(info.type);
-        if (info.kind == .theorem and
-            !try self.levels.definitionallyEqual(type_sort, &zero_level))
-            return error.Invalid;
-
-        var value: ?*const ExpressionNode = null;
-        if (info.value) |value_expression| {
-            if (info.is_unsafe) {
-                // Recorded but not checked, and safe declarations may
-                // not reference it. Its value is never unfolded.
-            } else {
-                value = value_expression;
-                try self.checkSupported(value_expression, &visited);
-                try self.checkLevelParametersDeclared(
-                    info.level_parameters,
-                    &.{ info.type, value_expression },
-                );
-                try self.check(value_expression, info.type);
-            }
-        } else {
-            try self.checkLevelParametersDeclared(info.level_parameters, &.{info.type});
-        }
-
-        try self.declarations.put(declaration.name(), .{
-            .kind = info.kind,
-            .level_parameters = info.level_parameters,
-            .type = info.type,
-            .value = value,
-            .is_unsafe = info.is_unsafe,
-        });
     }
 };
 
