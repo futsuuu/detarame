@@ -19,6 +19,8 @@ const Error = lean4export.Error;
 const Name = lean4export.Name;
 const Level = lean4export.Level;
 const ExpressionNode = lean4export.ExpressionNode;
+const Budget = @import("budget.zig");
+const Levels = @import("levels.zig");
 
 const DeclarationInfo = struct {
     kind: lean4export.DeclarationKind,
@@ -27,11 +29,6 @@ const DeclarationInfo = struct {
     value: ?*const ExpressionNode,
     is_unsafe: bool,
 };
-
-// Fuel and depth limits turn non-terminating or adversarial inputs
-// into declines instead of hangs or stack overflows.
-const max_depth = 8192;
-const fuel_limit: u64 = 50_000_000;
 
 pub const Checker = struct {
     alloc: Allocator,
@@ -43,30 +40,23 @@ pub const Checker = struct {
 
     context: std.ArrayList(*const ExpressionNode) = .empty, // binder types, innermost last
     current_unsafe: bool = false,
-    fuel: u64 = fuel_limit,
-    depth: usize = 0,
 
-    pub fn init(alloc: Allocator, environment: *const Environment) Checker {
+    // Shared by the level, term and checker operations. Allocated so
+    // the pointers inside `levels` stay valid when the Checker value
+    // itself moves.
+    budget: *Budget,
+    levels: Levels,
+
+    pub fn init(alloc: Allocator, environment: *const Environment) Error!Checker {
+        const budget = try alloc.create(Budget);
+        budget.* = .{};
         return .{
             .alloc = alloc,
             .environment = environment,
             .declarations = .init(alloc),
+            .budget = budget,
+            .levels = .{ .alloc = alloc, .budget = budget },
         };
-    }
-
-    fn burn(self: *Checker) Error!void {
-        if (self.fuel == 0) return error.Unsupported;
-        self.fuel -= 1;
-    }
-
-    fn enter(self: *Checker) Error!void {
-        try self.burn();
-        self.depth += 1;
-        if (self.depth > max_depth) return error.Unsupported;
-    }
-
-    fn leave(self: *Checker) void {
-        self.depth -= 1;
     }
 
     fn createLevel(self: *Checker, level: Level) Error!*const Level {
@@ -81,172 +71,6 @@ pub const Checker = struct {
         return node;
     }
 
-    const Atom = struct { parameter: ?*const Name, offset: u32 };
-
-    fn collectLevelParameters(
-        self: *Checker,
-        level: *const Level,
-        out: *std.ArrayList(*const Name),
-    ) Error!void {
-        try self.enter();
-        defer self.leave();
-        switch (level.*) {
-            .zero => {},
-            .successor => |inner| try self.collectLevelParameters(inner, out),
-            .max, .imax => |both| {
-                try self.collectLevelParameters(both.lhs, out);
-                try self.collectLevelParameters(both.rhs, out);
-            },
-            .parameter => |name| {
-                for (out.items) |parameter| {
-                    if (parameter == name) return;
-                }
-                try out.append(self.alloc, name);
-            },
-        }
-    }
-
-    fn levelIsZero(
-        self: *Checker,
-        level: *const Level,
-        zero_set: []const *const Name,
-    ) Error!bool {
-        try self.enter();
-        defer self.leave();
-        return switch (level.*) {
-            .zero => true,
-            .successor => false,
-            .parameter => |name| containsName(zero_set, name),
-            .max => |both| try self.levelIsZero(both.lhs, zero_set) and
-                try self.levelIsZero(both.rhs, zero_set),
-            .imax => |both| try self.levelIsZero(both.rhs, zero_set),
-        };
-    }
-
-    fn flattenLevel(
-        self: *Checker,
-        level: *const Level,
-        zero_set: []const *const Name,
-        offset: u32,
-        out: *std.ArrayList(Atom),
-    ) Error!void {
-        try self.enter();
-        defer self.leave();
-        switch (level.*) {
-            .zero => try out.append(self.alloc, .{ .parameter = null, .offset = offset }),
-            .successor => |inner| try self.flattenLevel(inner, zero_set, offset + 1, out),
-            .parameter => |name| try out.append(self.alloc, .{
-                .parameter = name,
-                .offset = offset,
-            }),
-            .max => |both| {
-                try self.flattenLevel(both.lhs, zero_set, offset, out);
-                try self.flattenLevel(both.rhs, zero_set, offset, out);
-            },
-            .imax => |both| {
-                if (try self.levelIsZero(both.rhs, zero_set)) {
-                    try out.append(self.alloc, .{ .parameter = null, .offset = offset });
-                } else {
-                    try self.flattenLevel(both.lhs, zero_set, offset, out);
-                    try self.flattenLevel(both.rhs, zero_set, offset, out);
-                }
-            },
-        }
-    }
-
-    fn atomsLessOrEqual(
-        left: []const Atom,
-        right: []const Atom,
-        zero_set: []const *const Name,
-    ) bool {
-        // Minimum possible value of right (max of its atoms' minima).
-        var right_minimum: u32 = 0;
-        for (right) |atom| {
-            const minimum = if (atom.parameter) |parameter|
-                atom.offset + @intFromBool(!containsName(zero_set, parameter))
-            else
-                atom.offset;
-            right_minimum = @max(right_minimum, minimum);
-        }
-        for (left) |atom| {
-            if (atom.parameter) |parameter| {
-                if (!containsName(zero_set, parameter)) {
-                    // Unbounded in parameter: needs a dominating parameter-atom in right.
-                    var dominated = false;
-                    for (right) |other| {
-                        if (other.parameter == parameter and other.offset >= atom.offset)
-                            dominated = true;
-                    }
-                    if (!dominated) return false;
-                    continue;
-                }
-            }
-            if (atom.offset > right_minimum) return false;
-        }
-        return true;
-    }
-
-    // A level denotes a function from parameter assignments to
-    // naturals. Decide equality by case split on which parameters are
-    // zero (the only thing `imax` branches on): under a fixed zero
-    // set, every level flattens to a max of atoms `parameter + offset`
-    // and constants, and such max-affine functions compare atom by
-    // atom (atomsLessOrEqual).
-    fn levelsDefinitionallyEqual(self: *Checker, x: *const Level, y: *const Level) Error!bool {
-        if (x == y) return true;
-        try self.burn();
-        var parameters: std.ArrayList(*const Name) = .empty;
-        try self.collectLevelParameters(x, &parameters);
-        try self.collectLevelParameters(y, &parameters);
-        if (parameters.items.len > 12) return error.Unsupported;
-
-        const subsets = @as(usize, 1) << @intCast(parameters.items.len);
-        for (0..subsets) |mask| {
-            var zero_set: std.ArrayList(*const Name) = .empty;
-            for (parameters.items, 0..) |parameter, i| {
-                if (mask & (@as(usize, 1) << @intCast(i)) != 0)
-                    try zero_set.append(self.alloc, parameter);
-            }
-            var x_atoms: std.ArrayList(Atom) = .empty;
-            var y_atoms: std.ArrayList(Atom) = .empty;
-            try self.flattenLevel(x, zero_set.items, 0, &x_atoms);
-            try self.flattenLevel(y, zero_set.items, 0, &y_atoms);
-            if (!atomsLessOrEqual(x_atoms.items, y_atoms.items, zero_set.items)) return false;
-            if (!atomsLessOrEqual(y_atoms.items, x_atoms.items, zero_set.items)) return false;
-        }
-        return true;
-    }
-
-    fn substituteLevel(
-        self: *Checker,
-        level: *const Level,
-        parameters: []const *const Name,
-        args: []const *const Level,
-    ) Error!*const Level {
-        try self.enter();
-        defer self.leave();
-        return switch (level.*) {
-            .zero => level,
-            .successor => |inner| try self.createLevel(.{
-                .successor = try self.substituteLevel(inner, parameters, args),
-            }),
-            .max => |both| try self.createLevel(.{ .max = .{
-                .lhs = try self.substituteLevel(both.lhs, parameters, args),
-                .rhs = try self.substituteLevel(both.rhs, parameters, args),
-            } }),
-            .imax => |both| try self.createLevel(.{ .imax = .{
-                .lhs = try self.substituteLevel(both.lhs, parameters, args),
-                .rhs = try self.substituteLevel(both.rhs, parameters, args),
-            } }),
-            .parameter => |name| blk: {
-                for (parameters, args) |parameter, arg| {
-                    if (parameter == name) break :blk arg;
-                }
-                break :blk level;
-            },
-        };
-    }
-
     fn substituteLevelsInExpression(
         self: *Checker,
         expression: *const ExpressionNode,
@@ -254,17 +78,17 @@ pub const Checker = struct {
         args: []const *const Level,
     ) Error!*const ExpressionNode {
         if (parameters.len == 0) return expression;
-        try self.enter();
-        defer self.leave();
+        try self.budget.enter();
+        defer self.budget.leave();
         return switch (expression.*) {
             .bound_variable => expression,
             .sort => |level| try self.createExpression(.{
-                .sort = try self.substituteLevel(level, parameters, args),
+                .sort = try self.levels.substitute(level, parameters, args),
             }),
             .constant => |constant| blk: {
                 const levels = try self.alloc.alloc(*const Level, constant.levels.len);
                 for (constant.levels, levels) |level, *out| {
-                    out.* = try self.substituteLevel(level, parameters, args);
+                    out.* = try self.levels.substitute(level, parameters, args);
                 }
                 break :blk try self.createExpression(.{ .constant = .{
                     .name = constant.name,
@@ -313,8 +137,8 @@ pub const Checker = struct {
         cutoff: u32,
     ) Error!*const ExpressionNode {
         if (delta == 0) return expression;
-        try self.enter();
-        defer self.leave();
+        try self.budget.enter();
+        defer self.budget.leave();
         return switch (expression.*) {
             .bound_variable => |index| if (index >= cutoff)
                 try self.createExpression(.{ .bound_variable = index + delta })
@@ -365,8 +189,8 @@ pub const Checker = struct {
         index: u32,
         replacement: *const ExpressionNode,
     ) Error!*const ExpressionNode {
-        try self.enter();
-        defer self.leave();
+        try self.budget.enter();
+        defer self.budget.leave();
         return switch (expression.*) {
             .bound_variable => |i| if (i == index)
                 try self.shift(replacement, index, 0)
@@ -411,8 +235,8 @@ pub const Checker = struct {
     }
 
     fn weakHeadNormalForm(self: *Checker, expression: *const ExpressionNode) Error!*const ExpressionNode {
-        try self.enter();
-        defer self.leave();
+        try self.budget.enter();
+        defer self.budget.leave();
         return switch (expression.*) {
             .application => |application| blk: {
                 const function = try self.weakHeadNormalForm(application.function);
@@ -446,8 +270,8 @@ pub const Checker = struct {
 
     fn definitionallyEqual(self: *Checker, x: *const ExpressionNode, y: *const ExpressionNode) Error!bool {
         if (x == y) return true;
-        try self.enter();
-        defer self.leave();
+        try self.budget.enter();
+        defer self.budget.leave();
 
         const x_normal_form = try self.weakHeadNormalForm(x);
         const y_normal_form = try self.weakHeadNormalForm(y);
@@ -490,7 +314,7 @@ pub const Checker = struct {
         };
         const sort = try self.weakHeadNormalForm(sort_of_x_type);
         if (sort.* != .sort) return false;
-        if (!try self.levelsDefinitionallyEqual(sort.sort, &lean4export.zero_level)) return false;
+        if (!try self.levels.definitionallyEqual(sort.sort, &lean4export.zero_level)) return false;
         const y_type = self.infer(y) catch |err| switch (err) {
             error.Invalid => return false,
             else => return err,
@@ -502,12 +326,12 @@ pub const Checker = struct {
         if (std.meta.activeTag(x.*) != std.meta.activeTag(y.*)) return false;
         return switch (x.*) {
             .bound_variable => |index| index == y.bound_variable,
-            .sort => |level| try self.levelsDefinitionallyEqual(level, y.sort),
+            .sort => |level| try self.levels.definitionallyEqual(level, y.sort),
             .constant => |constant| blk: {
                 if (constant.name != y.constant.name) break :blk false;
                 if (constant.levels.len != y.constant.levels.len) break :blk false;
                 for (constant.levels, y.constant.levels) |lx, ly| {
-                    if (!try self.levelsDefinitionallyEqual(lx, ly)) break :blk false;
+                    if (!try self.levels.definitionallyEqual(lx, ly)) break :blk false;
                 }
                 break :blk true;
             },
@@ -541,8 +365,8 @@ pub const Checker = struct {
     }
 
     fn infer(self: *Checker, expression: *const ExpressionNode) Error!*const ExpressionNode {
-        try self.enter();
-        defer self.leave();
+        try self.budget.enter();
+        defer self.budget.leave();
         return switch (expression.*) {
             .bound_variable => |index| blk: {
                 if (index >= self.context.items.len) return error.Invalid;
@@ -632,8 +456,8 @@ pub const Checker = struct {
         expression: *const ExpressionNode,
         visited: *std.AutoHashMap(*const ExpressionNode, void),
     ) Error!void {
-        try self.enter();
-        defer self.leave();
+        try self.budget.enter();
+        defer self.budget.leave();
         if (visited.contains(expression)) return;
         try visited.put(expression, {});
         switch (expression.*) {
@@ -661,16 +485,16 @@ pub const Checker = struct {
         visited: *std.AutoHashMap(*const ExpressionNode, void),
         out: *std.ArrayList(*const Name),
     ) Error!void {
-        try self.enter();
-        defer self.leave();
+        try self.budget.enter();
+        defer self.budget.leave();
         if (visited.contains(expression)) return;
         try visited.put(expression, {});
         switch (expression.*) {
             .bound_variable => {},
-            .sort => |level| try self.collectLevelParameters(level, out),
+            .sort => |level| try self.levels.collectParameters(level, out),
             .constant => |constant| {
                 for (constant.levels) |level| {
-                    try self.collectLevelParameters(level, out);
+                    try self.levels.collectParameters(level, out);
                 }
             },
             .application => |application| {
@@ -701,7 +525,7 @@ pub const Checker = struct {
             try self.collectExpressionLevelParameters(expression, &visited, &used);
         }
         for (used.items) |parameter| {
-            if (!containsName(level_parameters, parameter)) return error.Invalid;
+            if (!Levels.containsName(level_parameters, parameter)) return error.Invalid;
         }
     }
 
@@ -761,7 +585,7 @@ pub const Checker = struct {
 
         const type_sort = try self.inferSort(info.type);
         if (info.kind == .theorem and
-            !try self.levelsDefinitionallyEqual(type_sort, &lean4export.zero_level))
+            !try self.levels.definitionallyEqual(type_sort, &lean4export.zero_level))
             return error.Invalid;
 
         var value: ?*const ExpressionNode = null;
@@ -792,13 +616,6 @@ pub const Checker = struct {
     }
 };
 
-fn containsName(names: []const *const Name, name: *const Name) bool {
-    for (names) |n| {
-        if (n == name) return true;
-    }
-    return false;
-}
-
 fn nameIs(name: *const Name, parts: []const []const u8) bool {
     var current = name;
     var i = parts.len;
@@ -812,7 +629,7 @@ fn nameIs(name: *const Name, parts: []const []const u8) bool {
 }
 
 pub fn check(alloc: Allocator, environment: *const Environment) Error!void {
-    var checker = Checker.init(alloc, environment);
+    var checker = try Checker.init(alloc, environment);
     try checker.checkEnvironment();
 }
 
@@ -905,7 +722,7 @@ test "level equality: max commutes, imax collapses at zero" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const environment = try lean4export.parse(arena.allocator(), meta_line);
-    var checker = Checker.init(arena.allocator(), &environment);
+    var checker = try Checker.init(arena.allocator(), &environment);
 
     const u_name: Name = .{ .string = .{
         .prefix = &lean4export.anonymous_name,
@@ -921,16 +738,16 @@ test "level equality: max commutes, imax collapses at zero" {
     const v: Level = .{ .parameter = &v_name };
     const max_uv: Level = .{ .max = .{ .lhs = &u, .rhs = &v } };
     const max_vu: Level = .{ .max = .{ .lhs = &v, .rhs = &u } };
-    try std.testing.expect(try checker.levelsDefinitionallyEqual(&max_uv, &max_vu));
+    try std.testing.expect(try checker.levels.definitionallyEqual(&max_uv, &max_vu));
     // imax u 0 = 0, imax u 1 = max u 1
     const imax_u0: Level = .{ .imax = .{ .lhs = &u, .rhs = &zero } };
-    try std.testing.expect(try checker.levelsDefinitionallyEqual(&imax_u0, &zero));
+    try std.testing.expect(try checker.levels.definitionallyEqual(&imax_u0, &zero));
     const imax_u1: Level = .{ .imax = .{ .lhs = &u, .rhs = &one } };
     const max_u1: Level = .{ .max = .{ .lhs = &u, .rhs = &one } };
-    try std.testing.expect(try checker.levelsDefinitionallyEqual(&imax_u1, &max_u1));
+    try std.testing.expect(try checker.levels.definitionallyEqual(&imax_u1, &max_u1));
     // max u 1 != succ u
     const succ_u: Level = .{ .successor = &u };
-    try std.testing.expect(!try checker.levelsDefinitionallyEqual(&max_u1, &succ_u));
+    try std.testing.expect(!try checker.levels.definitionallyEqual(&max_u1, &succ_u));
 }
 
 // Example tests for the checker's internals. Expressions are built
@@ -1002,17 +819,17 @@ test "level equality: max absorbs successor, parameters are not constants" {
     const successor_u = try testLevel(alloc, .{ .successor = u });
     // max u (u + 1) = u + 1, but u != u + 1 and max u 1 != 1.
     const max_u_successor_u = try testLevel(alloc, .{ .max = .{ .lhs = u, .rhs = successor_u } });
-    try std.testing.expect(try checker.levelsDefinitionallyEqual(max_u_successor_u, successor_u));
-    try std.testing.expect(!try checker.levelsDefinitionallyEqual(u, successor_u));
+    try std.testing.expect(try checker.levels.definitionallyEqual(max_u_successor_u, successor_u));
+    try std.testing.expect(!try checker.levels.definitionallyEqual(u, successor_u));
     const max_u_one = try testLevel(alloc, .{ .max = .{ .lhs = u, .rhs = one } });
-    try std.testing.expect(!try checker.levelsDefinitionallyEqual(max_u_one, one));
+    try std.testing.expect(!try checker.levels.definitionallyEqual(max_u_one, one));
     // imax 0 u = u, but imax 1 u != max 1 u: at u = 0 the imax
     // collapses to 0 while the max stays 1.
     const imax_zero_u = try testLevel(alloc, .{ .imax = .{ .lhs = zero, .rhs = u } });
-    try std.testing.expect(try checker.levelsDefinitionallyEqual(imax_zero_u, u));
+    try std.testing.expect(try checker.levels.definitionallyEqual(imax_zero_u, u));
     const imax_one_u = try testLevel(alloc, .{ .imax = .{ .lhs = one, .rhs = u } });
     const max_one_u = try testLevel(alloc, .{ .max = .{ .lhs = one, .rhs = u } });
-    try std.testing.expect(!try checker.levelsDefinitionallyEqual(imax_one_u, max_one_u));
+    try std.testing.expect(!try checker.levels.definitionallyEqual(imax_one_u, max_one_u));
 }
 
 test "substituteLevel instantiates universe parameters" {
@@ -1028,9 +845,9 @@ test "substituteLevel instantiates universe parameters" {
     const v = try testLevel(alloc, .{ .parameter = v_name });
     const one = try testLevel(alloc, .{ .successor = &lean4export.zero_level });
     const max_u_v = try testLevel(alloc, .{ .max = .{ .lhs = u, .rhs = v } });
-    const substituted = try checker.substituteLevel(max_u_v, &.{u_name}, &.{one});
+    const substituted = try checker.levels.substitute(max_u_v, &.{u_name}, &.{one});
     const expected = try testLevel(alloc, .{ .max = .{ .lhs = one, .rhs = v } });
-    try std.testing.expect(try checker.levelsDefinitionallyEqual(substituted, expected));
+    try std.testing.expect(try checker.levels.definitionallyEqual(substituted, expected));
 }
 
 test "shift leaves bound variables below the cutoff alone" {
