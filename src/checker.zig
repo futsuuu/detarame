@@ -22,7 +22,6 @@ const ExpressionNode = lean4export.ExpressionNode;
 const Budget = @import("budget.zig");
 const Levels = @import("levels.zig");
 const Terms = @import("terms.zig");
-const helpers = @import("test_helpers.zig");
 
 const DeclarationInfo = struct {
     kind: lean4export.DeclarationKind,
@@ -97,6 +96,139 @@ pub const Checker = struct {
             },
             else => expression,
         };
+    }
+
+    test weakHeadNormalForm {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var checker = try Checker.init(arena.allocator());
+        const x_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "x" } };
+        const a_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "a" } };
+        const prop: ExpressionNode = .{ .sort = &lean4export.zero_level };
+        const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
+        const identity: ExpressionNode = .{ .lambda = .{
+            .name = &x_name,
+            .type = &prop,
+            .body = &bound_zero,
+            .binder_info = .default,
+        } };
+        const a: ExpressionNode = .{ .constant = .{ .name = &a_name, .levels = &.{} } };
+        // (fun x => x) a reduces to a.
+        const applied: ExpressionNode = .{
+            .application = .{ .function = &identity, .argument = &a },
+        };
+        try std.testing.expectEqual(&a, try checker.weakHeadNormalForm(&applied));
+    }
+
+    test "weakHeadNormalForm zeta-reduces a let" {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var checker = try Checker.init(arena.allocator());
+        const x_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "x" } };
+        const a_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "a" } };
+        const prop: ExpressionNode = .{ .sort = &lean4export.zero_level };
+        const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
+        const a: ExpressionNode = .{ .constant = .{ .name = &a_name, .levels = &.{} } };
+        // let x : Prop := a; x reduces to a.
+        const let_expression: ExpressionNode = .{ .let = .{
+            .name = &x_name,
+            .type = &prop,
+            .value = &a,
+            .body = &bound_zero,
+            .non_dependent = false,
+        } };
+        try std.testing.expectEqual(&a, try checker.weakHeadNormalForm(&let_expression));
+    }
+
+    test "weakHeadNormalForm leaves a non-dependent let alone" {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var checker = try Checker.init(arena.allocator());
+        const x_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "x" } };
+        const a_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "a" } };
+        const prop: ExpressionNode = .{ .sort = &lean4export.zero_level };
+        const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
+        const a: ExpressionNode = .{ .constant = .{ .name = &a_name, .levels = &.{} } };
+        const let_expression: ExpressionNode = .{ .let = .{
+            .name = &x_name,
+            .type = &prop,
+            .value = &a,
+            .body = &bound_zero,
+            .non_dependent = true,
+        } };
+        try std.testing.expectEqual(&let_expression, try checker.weakHeadNormalForm(&let_expression));
+    }
+
+    test "weakHeadNormalForm unfolds a definition" {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var checker = try Checker.init(arena.allocator());
+        const decl_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "answer" } };
+        const prop: ExpressionNode = .{ .sort = &lean4export.zero_level };
+        // definition answer : Prop := Prop
+        try checker.declarations.put(&decl_name, .{
+            .kind = .definition,
+            .level_parameters = &.{},
+            .type = &prop,
+            .value = &prop,
+            .is_unsafe = false,
+        });
+        const constant: ExpressionNode = .{ .constant = .{ .name = &decl_name, .levels = &.{} } };
+        try std.testing.expectEqual(&prop, try checker.weakHeadNormalForm(&constant));
+    }
+
+    test "weakHeadNormalForm does not unfold an axiom" {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var checker = try Checker.init(arena.allocator());
+        const decl_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "assumed" } };
+        const prop: ExpressionNode = .{ .sort = &lean4export.zero_level };
+        // axiom assumed : Prop := Prop
+        try checker.declarations.put(&decl_name, .{
+            .kind = .axiom,
+            .level_parameters = &.{},
+            .type = &prop,
+            .value = &prop,
+            .is_unsafe = false,
+        });
+        const constant: ExpressionNode = .{ .constant = .{ .name = &decl_name, .levels = &.{} } };
+        try std.testing.expectEqual(&constant, try checker.weakHeadNormalForm(&constant));
+    }
+
+    test "weakHeadNormalForm does not unfold a theorem" {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var checker = try Checker.init(arena.allocator());
+        const decl_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "proved" } };
+        const prop: ExpressionNode = .{ .sort = &lean4export.zero_level };
+        // theorem proved : Prop := Prop
+        try checker.declarations.put(&decl_name, .{
+            .kind = .theorem,
+            .level_parameters = &.{},
+            .type = &prop,
+            .value = &prop,
+            .is_unsafe = false,
+        });
+        const constant: ExpressionNode = .{ .constant = .{ .name = &decl_name, .levels = &.{} } };
+        try std.testing.expectEqual(&constant, try checker.weakHeadNormalForm(&constant));
+    }
+
+    test "weakHeadNormalForm does not unfold an opaque" {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var checker = try Checker.init(arena.allocator());
+        const decl_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "hidden" } };
+        const prop: ExpressionNode = .{ .sort = &lean4export.zero_level };
+        // opaque hidden : Prop := Prop
+        try checker.declarations.put(&decl_name, .{
+            .kind = .@"opaque",
+            .level_parameters = &.{},
+            .type = &prop,
+            .value = &prop,
+            .is_unsafe = false,
+        });
+        const constant: ExpressionNode = .{ .constant = .{ .name = &decl_name, .levels = &.{} } };
+        try std.testing.expectEqual(&constant, try checker.weakHeadNormalForm(&constant));
     }
 
     fn definitionallyEqual(self: *Checker, x: *const ExpressionNode, y: *const ExpressionNode) Error!bool {
@@ -195,6 +327,93 @@ pub const Checker = struct {
         return self.definitionallyEqual(x.body, y.body);
     }
 
+    test definitionallyEqual {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var checker = try Checker.init(arena.allocator());
+        const f_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "f" } };
+        const x_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "x" } };
+        const prop: ExpressionNode = .{ .sort = &lean4export.zero_level };
+        // f and (fun x => f x) are definitionally equal (eta).
+        const f: ExpressionNode = .{ .constant = .{ .name = &f_name, .levels = &.{} } };
+        const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
+        const f_applied: ExpressionNode = .{
+            .application = .{ .function = &f, .argument = &bound_zero },
+        };
+        const eta_expanded: ExpressionNode = .{ .lambda = .{
+            .name = &x_name,
+            .type = &prop,
+            .body = &f_applied,
+            .binder_info = .default,
+        } };
+        try std.testing.expect(try checker.definitionallyEqual(&f, &eta_expanded));
+        try std.testing.expect(try checker.definitionallyEqual(&eta_expanded, &f));
+    }
+
+    test "definitionallyEqual identifies proofs of the same proposition" {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var checker = try Checker.init(arena.allocator());
+        const p_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "p" } };
+        const h1_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "h1" } };
+        const h2_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "h2" } };
+        const prop: ExpressionNode = .{ .sort = &lean4export.zero_level };
+        // axiom p : Prop; axiom h1 : p; axiom h2 : p
+        const p: ExpressionNode = .{ .constant = .{ .name = &p_name, .levels = &.{} } };
+        try checker.declarations.put(&p_name, .{
+            .kind = .axiom,
+            .level_parameters = &.{},
+            .type = &prop,
+            .value = null,
+            .is_unsafe = false,
+        });
+        try checker.declarations.put(&h1_name, .{
+            .kind = .axiom,
+            .level_parameters = &.{},
+            .type = &p,
+            .value = null,
+            .is_unsafe = false,
+        });
+        try checker.declarations.put(&h2_name, .{
+            .kind = .axiom,
+            .level_parameters = &.{},
+            .type = &p,
+            .value = null,
+            .is_unsafe = false,
+        });
+        const h1: ExpressionNode = .{ .constant = .{ .name = &h1_name, .levels = &.{} } };
+        const h2: ExpressionNode = .{ .constant = .{ .name = &h2_name, .levels = &.{} } };
+        try std.testing.expect(try checker.definitionallyEqual(&h1, &h2));
+    }
+
+    test "definitionallyEqual does not identify elements of a type" {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var checker = try Checker.init(arena.allocator());
+        const a_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "a" } };
+        const b_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "b" } };
+        const one: Level = .{ .successor = &lean4export.zero_level };
+        const type_zero: ExpressionNode = .{ .sort = &one };
+        // axiom a : Type 0; axiom b : Type 0
+        try checker.declarations.put(&a_name, .{
+            .kind = .axiom,
+            .level_parameters = &.{},
+            .type = &type_zero,
+            .value = null,
+            .is_unsafe = false,
+        });
+        try checker.declarations.put(&b_name, .{
+            .kind = .axiom,
+            .level_parameters = &.{},
+            .type = &type_zero,
+            .value = null,
+            .is_unsafe = false,
+        });
+        const a: ExpressionNode = .{ .constant = .{ .name = &a_name, .levels = &.{} } };
+        const b: ExpressionNode = .{ .constant = .{ .name = &b_name, .levels = &.{} } };
+        try std.testing.expect(!try checker.definitionallyEqual(&a, &b));
+    }
+
     fn infer(self: *Checker, expression: *const ExpressionNode) Error!*const ExpressionNode {
         try self.budget.enter();
         defer self.budget.leave();
@@ -263,6 +482,110 @@ pub const Checker = struct {
         };
     }
 
+    test infer {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var checker = try Checker.init(arena.allocator());
+        const p_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "p" } };
+        const h_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "h" } };
+        const prop: ExpressionNode = .{ .sort = &lean4export.zero_level };
+        // axiom p : Prop. (h : p) -> p is a proposition.
+        const p: ExpressionNode = .{ .constant = .{ .name = &p_name, .levels = &.{} } };
+        try checker.declarations.put(&p_name, .{
+            .kind = .axiom,
+            .level_parameters = &.{},
+            .type = &prop,
+            .value = null,
+            .is_unsafe = false,
+        });
+        const pi: ExpressionNode = .{ .forall = .{
+            .name = &h_name,
+            .type = &p,
+            .body = &p,
+            .binder_info = .default,
+        } };
+        try std.testing.expect(try checker.definitionallyEqual(try checker.infer(&pi), &prop));
+    }
+
+    test "infer: Sort u lives in Sort (u + 1)" {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var checker = try Checker.init(arena.allocator());
+        const prop: ExpressionNode = .{ .sort = &lean4export.zero_level };
+        const one: Level = .{ .successor = &lean4export.zero_level };
+        const type_zero: ExpressionNode = .{ .sort = &one };
+        // Prop : Type 0
+        try std.testing.expect(try checker.definitionallyEqual(try checker.infer(&prop), &type_zero));
+    }
+
+    test "infer instantiates a constant's universe levels" {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var checker = try Checker.init(arena.allocator());
+        const u_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "u" } };
+        const x_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "x" } };
+        const id_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "id" } };
+        // axiom id.{u} : Sort u -> Sort u. id.{1} : Type 0 -> Type 0.
+        const u: Level = .{ .parameter = &u_name };
+        const sort_u: ExpressionNode = .{ .sort = &u };
+        const id_type: ExpressionNode = .{ .forall = .{
+            .name = &x_name,
+            .type = &sort_u,
+            .body = &sort_u,
+            .binder_info = .default,
+        } };
+        try checker.declarations.put(&id_name, .{
+            .kind = .axiom,
+            .level_parameters = &.{&u_name},
+            .type = &id_type,
+            .value = null,
+            .is_unsafe = false,
+        });
+        const one: Level = .{ .successor = &lean4export.zero_level };
+        const id_at_one: ExpressionNode = .{ .constant = .{
+            .name = &id_name,
+            .levels = &.{&one},
+        } };
+        const type_zero: ExpressionNode = .{ .sort = &one };
+        const expected: ExpressionNode = .{ .forall = .{
+            .name = &x_name,
+            .type = &type_zero,
+            .body = &type_zero,
+            .binder_info = .default,
+        } };
+        try std.testing.expect(try checker.definitionallyEqual(try checker.infer(&id_at_one), &expected));
+    }
+
+    test "infer rejects a constant with the wrong number of universe levels" {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var checker = try Checker.init(arena.allocator());
+        const u_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "u" } };
+        const x_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "x" } };
+        const id_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "id" } };
+        // axiom id.{u} : Sort u -> Sort u, used without levels.
+        const u: Level = .{ .parameter = &u_name };
+        const sort_u: ExpressionNode = .{ .sort = &u };
+        const id_type: ExpressionNode = .{ .forall = .{
+            .name = &x_name,
+            .type = &sort_u,
+            .body = &sort_u,
+            .binder_info = .default,
+        } };
+        try checker.declarations.put(&id_name, .{
+            .kind = .axiom,
+            .level_parameters = &.{&u_name},
+            .type = &id_type,
+            .value = null,
+            .is_unsafe = false,
+        });
+        const id_without_levels: ExpressionNode = .{ .constant = .{
+            .name = &id_name,
+            .levels = &.{},
+        } };
+        try std.testing.expectError(error.Invalid, checker.infer(&id_without_levels));
+    }
+
     fn inferSort(self: *Checker, expression: *const ExpressionNode) Error!*const Level {
         const y_type = try self.weakHeadNormalForm(try self.infer(expression));
         if (y_type.* != .sort) return error.Invalid;
@@ -308,6 +631,31 @@ pub const Checker = struct {
             },
             .projection, .natural_literal, .string_literal => return error.Unsupported,
         }
+    }
+
+    test checkSupported {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var checker = try Checker.init(arena.allocator());
+        const x_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "x" } };
+        const point_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "Point" } };
+        const prop: ExpressionNode = .{ .sort = &lean4export.zero_level };
+        // A projection under a binder is declined even though
+        // inference might never reach it.
+        const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
+        const projection: ExpressionNode = .{ .projection = .{
+            .type_name = &point_name,
+            .index = 0,
+            .structure = &bound_zero,
+        } };
+        const lambda: ExpressionNode = .{ .lambda = .{
+            .name = &x_name,
+            .type = &prop,
+            .body = &projection,
+            .binder_info = .default,
+        } };
+        var visited: std.AutoHashMap(*const ExpressionNode, void) = .init(arena.allocator());
+        try std.testing.expectError(error.Unsupported, checker.checkSupported(&lambda, &visited));
     }
 
     fn collectExpressionLevelParameters(
@@ -459,6 +807,25 @@ fn nameIs(name: *const Name, parts: []const []const u8) bool {
     return current.* == .anonymous;
 }
 
+test nameIs {
+    // Lean.ofReduceBool, as used for the native_decide decline.
+    const lean_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "Lean" } };
+    const full: Name = .{ .string = .{ .prefix = &lean_name, .string = "ofReduceBool" } };
+    try std.testing.expect(nameIs(&full, &.{ "Lean", "ofReduceBool" }));
+}
+
+test "nameIs does not match a suffix alone" {
+    const lean_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "Lean" } };
+    const full: Name = .{ .string = .{ .prefix = &lean_name, .string = "ofReduceBool" } };
+    try std.testing.expect(!nameIs(&full, &.{"ofReduceBool"}));
+}
+
+test "nameIs does not match a different component" {
+    const lean_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "Lean" } };
+    const full: Name = .{ .string = .{ .prefix = &lean_name, .string = "ofReduceBool" } };
+    try std.testing.expect(!nameIs(&full, &.{ "Lean", "trustCompiler" }));
+}
+
 pub fn check(alloc: Allocator, environment: *const Environment) Error!void {
     var checker = try Checker.init(alloc);
     try checker.checkEnvironment(environment);
@@ -476,7 +843,7 @@ fn checkSource(src: []const u8) Error!void {
     return check(arena.allocator(), &environment);
 }
 
-test "basicDef accepts, badDef rejects" {
+test check {
     try checkSource(meta_line ++
         \\{"in":1,"str":{"pre":0,"str":"basicDef"}}
         \\{"il":1,"succ":0}
@@ -485,6 +852,9 @@ test "basicDef accepts, badDef rejects" {
         \\{"def":{"all":[1],"hints":"opaque","levelParams":[],"name":1,"safety":"safe","type":0,"value":1}}
         \\
     );
+}
+
+test "check rejects a definition whose value has the wrong type" {
     try std.testing.expectError(error.Invalid, checkSource(meta_line ++
         \\{"in":1,"str":{"pre":0,"str":"badDef"}}
         \\{"ie":0,"sort":0}
@@ -522,7 +892,7 @@ test "beta reduction and dependent type" {
     );
 }
 
-test "self reference rejects, inductive declines" {
+test "check rejects a self reference" {
     try std.testing.expectError(error.Invalid, checkSource(meta_line ++
         \\{"in":1,"str":{"pre":0,"str":"parameter"}}
         \\{"ie":0,"sort":0}
@@ -530,6 +900,9 @@ test "self reference rejects, inductive declines" {
         \\{"thm":{"all":[1],"levelParams":[],"name":1,"type":0,"value":1}}
         \\
     ));
+}
+
+test "check declines an inductive declaration" {
     try std.testing.expectError(error.Unsupported, checkSource(meta_line ++
         \\{"in":1,"str":{"pre":0,"str":"Empty"}}
         \\{"ie":0,"sort":0}
@@ -547,254 +920,4 @@ test "self reference rejects, inductive declines" {
         \\{"inductive":{"ctors":[],"recs":[{"all":[1],"isUnsafe":false,"k":false,"levelParams":[3],"name":2,"numIndices":0,"numMinors":0,"numMotives":1,"numParams":0,"rules":[],"type":6}],"types":[{"all":[1],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}
         \\
     ));
-}
-
-// Example tests for the checker's internals. Expressions are built
-// directly as nodes; the Lean reading of each example is in the test
-// name or a short comment.
-
-fn testChecker(alloc: Allocator) !Checker {
-    return Checker.init(alloc);
-}
-
-test "weakHeadNormalForm: beta and zeta reduce, non-dependent let stays" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    var checker = try testChecker(alloc);
-
-    const x_name = try helpers.name(alloc, "x");
-    const a_name = try helpers.name(alloc, "a");
-    const prop = try helpers.sort(alloc, 0);
-    const bound_zero = try helpers.expression(alloc, .{ .bound_variable = 0 });
-    const identity = try helpers.expression(alloc, .{
-        .lambda = helpers.binder(x_name, prop, bound_zero),
-    });
-    const a = try helpers.constant(alloc, a_name);
-    // (fun x => x) a reduces to a.
-    const applied = try helpers.expression(alloc, .{
-        .application = .{ .function = identity, .argument = a },
-    });
-    try std.testing.expectEqual(a, try checker.weakHeadNormalForm(applied));
-
-    // let x : Prop := a; x reduces to a (zeta).
-    const let_expression = try helpers.expression(alloc, .{ .let = .{
-        .name = x_name,
-        .type = prop,
-        .value = a,
-        .body = bound_zero,
-        .non_dependent = false,
-    } });
-    try std.testing.expectEqual(a, try checker.weakHeadNormalForm(let_expression));
-
-    // A non-dependent let is not unfolded at the head.
-    const non_dependent_let = try helpers.expression(alloc, .{ .let = .{
-        .name = x_name,
-        .type = prop,
-        .value = a,
-        .body = bound_zero,
-        .non_dependent = true,
-    } });
-    try std.testing.expectEqual(non_dependent_let, try checker.weakHeadNormalForm(non_dependent_let));
-}
-
-test "weakHeadNormalForm: delta unfolds definitions, not axioms or theorems" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    var checker = try testChecker(alloc);
-
-    // def answer : Prop := Prop unfolds; axiom/theorem do not.
-    const prop = try helpers.sort(alloc, 0);
-    const cases = [_]struct { name: []const u8, kind: lean4export.DeclarationKind, unfolds: bool }{
-        .{ .name = "answer", .kind = .definition, .unfolds = true },
-        .{ .name = "assumed", .kind = .axiom, .unfolds = false },
-        .{ .name = "proved", .kind = .theorem, .unfolds = false },
-        .{ .name = "hidden", .kind = .@"opaque", .unfolds = false },
-    };
-    for (cases) |case| {
-        const name = try helpers.name(alloc, case.name);
-        try checker.declarations.put(name, .{
-            .kind = case.kind,
-            .level_parameters = &.{},
-            .type = prop,
-            .value = prop,
-            .is_unsafe = false,
-        });
-        const constant = try helpers.constant(alloc, name);
-        const normal_form = try checker.weakHeadNormalForm(constant);
-        try std.testing.expectEqual(case.unfolds, normal_form == prop);
-    }
-}
-
-test "definitionallyEqual: eta for functions" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    var checker = try testChecker(alloc);
-
-    // f and (fun x => f x) are definitionally equal.
-    const f_name = try helpers.name(alloc, "f");
-    const x_name = try helpers.name(alloc, "x");
-    const prop = try helpers.sort(alloc, 0);
-    const f = try helpers.constant(alloc, f_name);
-    const bound_zero = try helpers.expression(alloc, .{ .bound_variable = 0 });
-    const f_applied = try helpers.expression(alloc, .{
-        .application = .{ .function = f, .argument = bound_zero },
-    });
-    const eta_expanded = try helpers.expression(alloc, .{
-        .lambda = helpers.binder(x_name, prop, f_applied),
-    });
-    try std.testing.expect(try checker.definitionallyEqual(f, eta_expanded));
-    try std.testing.expect(try checker.definitionallyEqual(eta_expanded, f));
-}
-
-test "definitionallyEqual: proof irrelevance only inside Prop" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    var checker = try testChecker(alloc);
-
-    // axiom p : Prop; axiom h1 : p; axiom h2 : p  -- h1 and h2 are
-    // definitionally equal. Two elements of a Type are not.
-    const prop = try helpers.sort(alloc, 0);
-    const type_zero = try helpers.sort(alloc, 1);
-    const p_name = try helpers.name(alloc, "p");
-    const p = try helpers.constant(alloc, p_name);
-    try checker.declarations.put(p_name, .{
-        .kind = .axiom,
-        .level_parameters = &.{},
-        .type = prop,
-        .value = null,
-        .is_unsafe = false,
-    });
-    var proofs: [2]*const ExpressionNode = undefined;
-    var elements: [2]*const ExpressionNode = undefined;
-    for ([_][]const u8{ "h1", "h2" }, 0..) |name_string, i| {
-        const name = try helpers.name(alloc, name_string);
-        try checker.declarations.put(name, .{
-            .kind = .axiom,
-            .level_parameters = &.{},
-            .type = p,
-            .value = null,
-            .is_unsafe = false,
-        });
-        proofs[i] = try helpers.constant(alloc, name);
-    }
-    for ([_][]const u8{ "a", "b" }, 0..) |name_string, i| {
-        const name = try helpers.name(alloc, name_string);
-        try checker.declarations.put(name, .{
-            .kind = .axiom,
-            .level_parameters = &.{},
-            .type = type_zero,
-            .value = null,
-            .is_unsafe = false,
-        });
-        elements[i] = try helpers.constant(alloc, name);
-    }
-    try std.testing.expect(try checker.definitionallyEqual(proofs[0], proofs[1]));
-    try std.testing.expect(!try checker.definitionallyEqual(elements[0], elements[1]));
-}
-
-test "infer: pi into a proposition is a proposition, Sort u lives in Sort (u+1)" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    var checker = try testChecker(alloc);
-
-    // axiom p : Prop. (h : p) -> p : Prop, and Prop : Type 0.
-    const prop = try helpers.sort(alloc, 0);
-    const p_name = try helpers.name(alloc, "p");
-    const h_name = try helpers.name(alloc, "h");
-    const p = try helpers.constant(alloc, p_name);
-    try checker.declarations.put(p_name, .{
-        .kind = .axiom,
-        .level_parameters = &.{},
-        .type = prop,
-        .value = null,
-        .is_unsafe = false,
-    });
-    const pi = try helpers.expression(alloc, .{
-        .forall = helpers.binder(h_name, p, p),
-    });
-    const pi_type = try checker.infer(pi);
-    try std.testing.expect(try checker.definitionallyEqual(pi_type, prop));
-
-    const type_zero = try helpers.sort(alloc, 1);
-    const prop_type = try checker.infer(prop);
-    try std.testing.expect(try checker.definitionallyEqual(prop_type, type_zero));
-}
-
-test "infer: constant instantiates universe levels, wrong arity rejects" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    var checker = try testChecker(alloc);
-
-    // axiom id.{u} : Sort u -> Sort u. id.{1} : Type 0 -> Type 0.
-    const u_name = try helpers.name(alloc, "u");
-    const x_name = try helpers.name(alloc, "x");
-    const u = try helpers.level(alloc, .{ .parameter = u_name });
-    const sort_u = try helpers.expression(alloc, .{ .sort = u });
-    const id_type = try helpers.expression(alloc, .{
-        .forall = helpers.binder(x_name, sort_u, sort_u),
-    });
-    const id_name = try helpers.name(alloc, "id");
-    try checker.declarations.put(id_name, .{
-        .kind = .axiom,
-        .level_parameters = &.{u_name},
-        .type = id_type,
-        .value = null,
-        .is_unsafe = false,
-    });
-    const one = try helpers.level(alloc, .{ .successor = &lean4export.zero_level });
-    const levels = try alloc.alloc(*const Level, 1);
-    levels[0] = one;
-    const id_at_one = try helpers.expression(alloc, .{
-        .constant = .{ .name = id_name, .levels = levels },
-    });
-    const type_zero = try helpers.sort(alloc, 1);
-    const expected = try helpers.expression(alloc, .{
-        .forall = helpers.binder(x_name, type_zero, type_zero),
-    });
-    try std.testing.expect(try checker.definitionallyEqual(try checker.infer(id_at_one), expected));
-
-    const id_without_levels = try helpers.constant(alloc, id_name);
-    try std.testing.expectError(error.Invalid, checker.infer(id_without_levels));
-}
-
-test "checkSupported declines projections even under a binder" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    var checker = try testChecker(alloc);
-
-    const x_name = try helpers.name(alloc, "x");
-    const structure_name = try helpers.name(alloc, "Point");
-    const prop = try helpers.sort(alloc, 0);
-    const bound_zero = try helpers.expression(alloc, .{ .bound_variable = 0 });
-    const projection = try helpers.expression(alloc, .{ .projection = .{
-        .type_name = structure_name,
-        .index = 0,
-        .structure = bound_zero,
-    } });
-    const lambda = try helpers.expression(alloc, .{
-        .lambda = helpers.binder(x_name, prop, projection),
-    });
-    var visited: std.AutoHashMap(*const ExpressionNode, void) = .init(alloc);
-    try std.testing.expectError(error.Unsupported, checker.checkSupported(lambda, &visited));
-}
-
-test "nameIs matches dotted names component by component" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    // Lean.ofReduceBool, as used for the native_decide decline.
-    const lean_name = try helpers.name(alloc, "Lean");
-    const full = try alloc.create(Name);
-    full.* = .{ .string = .{ .prefix = lean_name, .string = "ofReduceBool" } };
-    try std.testing.expect(nameIs(full, &.{ "Lean", "ofReduceBool" }));
-    try std.testing.expect(!nameIs(full, &.{"ofReduceBool"}));
-    try std.testing.expect(!nameIs(full, &.{ "Lean", "trustCompiler" }));
 }
