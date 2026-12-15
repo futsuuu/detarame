@@ -21,6 +21,7 @@ const Level = lean4export.Level;
 const ExpressionNode = lean4export.ExpressionNode;
 const Budget = @import("budget.zig");
 const Levels = @import("levels.zig");
+const Terms = @import("terms.zig");
 
 const DeclarationInfo = struct {
     kind: lean4export.DeclarationKind,
@@ -46,6 +47,7 @@ pub const Checker = struct {
     // itself moves.
     budget: *Budget,
     levels: Levels,
+    terms: Terms,
 
     pub fn init(alloc: Allocator, environment: *const Environment) Error!Checker {
         const budget = try alloc.create(Budget);
@@ -56,181 +58,11 @@ pub const Checker = struct {
             .declarations = .init(alloc),
             .budget = budget,
             .levels = .{ .alloc = alloc, .budget = budget },
-        };
-    }
-
-    fn createLevel(self: *Checker, level: Level) Error!*const Level {
-        const node = try self.alloc.create(Level);
-        node.* = level;
-        return node;
-    }
-
-    fn createExpression(self: *Checker, expression: ExpressionNode) Error!*const ExpressionNode {
-        const node = try self.alloc.create(ExpressionNode);
-        node.* = expression;
-        return node;
-    }
-
-    fn substituteLevelsInExpression(
-        self: *Checker,
-        expression: *const ExpressionNode,
-        parameters: []const *const Name,
-        args: []const *const Level,
-    ) Error!*const ExpressionNode {
-        if (parameters.len == 0) return expression;
-        try self.budget.enter();
-        defer self.budget.leave();
-        return switch (expression.*) {
-            .bound_variable => expression,
-            .sort => |level| try self.createExpression(.{
-                .sort = try self.levels.substitute(level, parameters, args),
-            }),
-            .constant => |constant| blk: {
-                const levels = try self.alloc.alloc(*const Level, constant.levels.len);
-                for (constant.levels, levels) |level, *out| {
-                    out.* = try self.levels.substitute(level, parameters, args);
-                }
-                break :blk try self.createExpression(.{ .constant = .{
-                    .name = constant.name,
-                    .levels = levels,
-                } });
+            .terms = .{
+                .alloc = alloc,
+                .budget = budget,
+                .levels = .{ .alloc = alloc, .budget = budget },
             },
-            .application => |application| try self.createExpression(.{ .application = .{
-                .function = try self.substituteLevelsInExpression(application.function, parameters, args),
-                .argument = try self.substituteLevelsInExpression(application.argument, parameters, args),
-            } }),
-            .lambda => |binder| try self.createExpression(.{
-                .lambda = try self.substituteLevelsInBinder(binder, parameters, args),
-            }),
-            .forall => |binder| try self.createExpression(.{
-                .forall = try self.substituteLevelsInBinder(binder, parameters, args),
-            }),
-            .let => |let_expression| try self.createExpression(.{ .let = .{
-                .name = let_expression.name,
-                .type = try self.substituteLevelsInExpression(let_expression.type, parameters, args),
-                .value = try self.substituteLevelsInExpression(let_expression.value, parameters, args),
-                .body = try self.substituteLevelsInExpression(let_expression.body, parameters, args),
-                .non_dependent = let_expression.non_dependent,
-            } }),
-            .projection, .natural_literal, .string_literal => return error.Unsupported,
-        };
-    }
-
-    fn substituteLevelsInBinder(
-        self: *Checker,
-        binder: lean4export.Binder,
-        parameters: []const *const Name,
-        args: []const *const Level,
-    ) Error!lean4export.Binder {
-        return .{
-            .name = binder.name,
-            .type = try self.substituteLevelsInExpression(binder.type, parameters, args),
-            .body = try self.substituteLevelsInExpression(binder.body, parameters, args),
-            .binder_info = binder.binder_info,
-        };
-    }
-
-    fn shift(
-        self: *Checker,
-        expression: *const ExpressionNode,
-        delta: u32,
-        cutoff: u32,
-    ) Error!*const ExpressionNode {
-        if (delta == 0) return expression;
-        try self.budget.enter();
-        defer self.budget.leave();
-        return switch (expression.*) {
-            .bound_variable => |index| if (index >= cutoff)
-                try self.createExpression(.{ .bound_variable = index + delta })
-            else
-                expression,
-            .sort, .constant => expression,
-            .application => |application| try self.createExpression(.{ .application = .{
-                .function = try self.shift(application.function, delta, cutoff),
-                .argument = try self.shift(application.argument, delta, cutoff),
-            } }),
-            .lambda => |binder| try self.createExpression(.{
-                .lambda = try self.shiftBinder(binder, delta, cutoff),
-            }),
-            .forall => |binder| try self.createExpression(.{
-                .forall = try self.shiftBinder(binder, delta, cutoff),
-            }),
-            .let => |let_expression| try self.createExpression(.{ .let = .{
-                .name = let_expression.name,
-                .type = try self.shift(let_expression.type, delta, cutoff),
-                .value = try self.shift(let_expression.value, delta, cutoff),
-                .body = try self.shift(let_expression.body, delta, cutoff + 1),
-                .non_dependent = let_expression.non_dependent,
-            } }),
-            .projection, .natural_literal, .string_literal => return error.Unsupported,
-        };
-    }
-
-    fn shiftBinder(
-        self: *Checker,
-        binder: lean4export.Binder,
-        delta: u32,
-        cutoff: u32,
-    ) Error!lean4export.Binder {
-        return .{
-            .name = binder.name,
-            .type = try self.shift(binder.type, delta, cutoff),
-            .body = try self.shift(binder.body, delta, cutoff + 1),
-            .binder_info = binder.binder_info,
-        };
-    }
-
-    // Replace bound variable `index` by `replacement` (shifted
-    // decrement higher bvars. `replacement` is given in the context outside
-    // the binder.
-    fn substitute(
-        self: *Checker,
-        expression: *const ExpressionNode,
-        index: u32,
-        replacement: *const ExpressionNode,
-    ) Error!*const ExpressionNode {
-        try self.budget.enter();
-        defer self.budget.leave();
-        return switch (expression.*) {
-            .bound_variable => |i| if (i == index)
-                try self.shift(replacement, index, 0)
-            else if (i > index)
-                try self.createExpression(.{ .bound_variable = i - 1 })
-            else
-                expression,
-            .sort, .constant => expression,
-            .application => |application| try self.createExpression(.{ .application = .{
-                .function = try self.substitute(application.function, index, replacement),
-                .argument = try self.substitute(application.argument, index, replacement),
-            } }),
-            .lambda => |binder| try self.createExpression(.{
-                .lambda = try self.substituteBinder(binder, index, replacement),
-            }),
-            .forall => |binder| try self.createExpression(.{
-                .forall = try self.substituteBinder(binder, index, replacement),
-            }),
-            .let => |let_expression| try self.createExpression(.{ .let = .{
-                .name = let_expression.name,
-                .type = try self.substitute(let_expression.type, index, replacement),
-                .value = try self.substitute(let_expression.value, index, replacement),
-                .body = try self.substitute(let_expression.body, index + 1, replacement),
-                .non_dependent = let_expression.non_dependent,
-            } }),
-            .projection, .natural_literal, .string_literal => return error.Unsupported,
-        };
-    }
-
-    fn substituteBinder(
-        self: *Checker,
-        binder: lean4export.Binder,
-        index: u32,
-        replacement: *const ExpressionNode,
-    ) Error!lean4export.Binder {
-        return .{
-            .name = binder.name,
-            .type = try self.substitute(binder.type, index, replacement),
-            .body = try self.substitute(binder.body, index + 1, replacement),
-            .binder_info = binder.binder_info,
         };
     }
 
@@ -241,15 +73,15 @@ pub const Checker = struct {
             .application => |application| blk: {
                 const function = try self.weakHeadNormalForm(application.function);
                 if (function.* == .lambda) {
-                    break :blk try self.weakHeadNormalForm(try self.substitute(function.lambda.body, 0, application.argument));
+                    break :blk try self.weakHeadNormalForm(try self.terms.substitute(function.lambda.body, 0, application.argument));
                 }
                 break :blk if (function == application.function)
                     expression
                 else
-                    try self.createExpression(.{ .application = .{ .function = function, .argument = application.argument } });
+                    try self.terms.create(.{ .application = .{ .function = function, .argument = application.argument } });
             },
             .let => |let_expression| if (!let_expression.non_dependent)
-                try self.weakHeadNormalForm(try self.substitute(let_expression.body, 0, let_expression.value))
+                try self.weakHeadNormalForm(try self.terms.substitute(let_expression.body, 0, let_expression.value))
             else
                 expression,
             .constant => |constant| blk: {
@@ -257,7 +89,7 @@ pub const Checker = struct {
                 if (info.kind != .definition) break :blk expression;
                 const value = info.value orelse break :blk expression;
                 if (constant.levels.len != info.level_parameters.len) break :blk expression;
-                const instantiated = try self.substituteLevelsInExpression(
+                const instantiated = try self.terms.substituteLevels(
                     value,
                     info.level_parameters,
                     constant.levels,
@@ -293,9 +125,9 @@ pub const Checker = struct {
         lambda: lean4export.Binder,
         other: *const ExpressionNode,
     ) Error!bool {
-        const shifted = try self.shift(other, 1, 0);
-        const bound_variable_zero = try self.createExpression(.{ .bound_variable = 0 });
-        const applied = try self.createExpression(.{
+        const shifted = try self.terms.shift(other, 1, 0);
+        const bound_variable_zero = try self.terms.create(.{ .bound_variable = 0 });
+        const applied = try self.terms.create(.{
             .application = .{ .function = shifted, .argument = bound_variable_zero },
         });
         try self.context.append(self.alloc, lambda.type);
@@ -371,10 +203,10 @@ pub const Checker = struct {
             .bound_variable => |index| blk: {
                 if (index >= self.context.items.len) return error.Invalid;
                 const y_type = self.context.items[self.context.items.len - 1 - @as(usize, @intCast(index))];
-                break :blk try self.shift(y_type, @intCast(index + 1), 0);
+                break :blk try self.terms.shift(y_type, @intCast(index + 1), 0);
             },
-            .sort => |level| try self.createExpression(.{
-                .sort = try self.createLevel(.{ .successor = level }),
+            .sort => |level| try self.terms.create(.{
+                .sort = try self.levels.create(.{ .successor = level }),
             }),
             .constant => |constant| blk: {
                 // native_decide support is declined.
@@ -387,7 +219,7 @@ pub const Checker = struct {
                     return error.Invalid;
                 if (constant.levels.len != info.level_parameters.len)
                     return error.Invalid;
-                break :blk try self.substituteLevelsInExpression(
+                break :blk try self.terms.substituteLevels(
                     info.type,
                     info.level_parameters,
                     constant.levels,
@@ -397,14 +229,14 @@ pub const Checker = struct {
                 const function_type = try self.weakHeadNormalForm(try self.infer(application.function));
                 if (function_type.* != .forall) return error.Invalid;
                 try self.check(application.argument, function_type.forall.type);
-                break :blk try self.substitute(function_type.forall.body, 0, application.argument);
+                break :blk try self.terms.substitute(function_type.forall.body, 0, application.argument);
             },
             .lambda => |binder| blk: {
                 try self.checkIsSort(binder.type);
                 try self.context.append(self.alloc, binder.type);
                 defer _ = self.context.pop();
                 const body_type = try self.infer(binder.body);
-                break :blk try self.createExpression(.{ .forall = .{
+                break :blk try self.terms.create(.{ .forall = .{
                     .name = binder.name,
                     .type = binder.type,
                     .body = body_type,
@@ -416,7 +248,7 @@ pub const Checker = struct {
                 try self.context.append(self.alloc, binder.type);
                 defer _ = self.context.pop();
                 const body_sort = try self.inferSort(binder.body);
-                break :blk try self.createExpression(.{ .sort = try self.createLevel(.{
+                break :blk try self.terms.create(.{ .sort = try self.levels.create(.{
                     .imax = .{ .lhs = domain_sort, .rhs = body_sort },
                 }) });
             },
@@ -426,7 +258,7 @@ pub const Checker = struct {
                 try self.context.append(self.alloc, let_expression.type);
                 defer _ = self.context.pop();
                 const body_type = try self.infer(let_expression.body);
-                break :blk try self.substitute(body_type, 0, let_expression.value);
+                break :blk try self.terms.substitute(body_type, 0, let_expression.value);
             },
             .projection, .natural_literal, .string_literal => return error.Unsupported,
         };
@@ -868,7 +700,7 @@ test "shift leaves bound variables below the cutoff alone" {
     const lambda = try testExpression(alloc, .{
         .lambda = testBinder(alloc, x_name, prop, applied),
     });
-    const shifted = try checker.shift(lambda, 1, 0);
+    const shifted = try checker.terms.shift(lambda, 1, 0);
     try std.testing.expectEqual(@as(u64, 0), shifted.lambda.body.application.function.bound_variable);
     try std.testing.expectEqual(@as(u64, 2), shifted.lambda.body.application.argument.bound_variable);
 }
@@ -889,12 +721,12 @@ test "substitute does not capture free variables under a binder" {
         .lambda = testBinder(alloc, y_name, prop, bound_one),
     });
     const bound_zero = try testExpression(alloc, .{ .bound_variable = 0 });
-    const substituted = try checker.substitute(lambda, 0, bound_zero);
+    const substituted = try checker.terms.substitute(lambda, 0, bound_zero);
     try std.testing.expectEqual(@as(u64, 1), substituted.lambda.body.bound_variable);
 
     // Variables above the substituted index move down by one.
     const bound_two = try testExpression(alloc, .{ .bound_variable = 2 });
-    const decremented = try checker.substitute(bound_two, 0, bound_zero);
+    const decremented = try checker.terms.substitute(bound_two, 0, bound_zero);
     try std.testing.expectEqual(@as(u64, 1), decremented.bound_variable);
 }
 

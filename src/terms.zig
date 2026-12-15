@@ -1,0 +1,189 @@
+//! Pure term operations: shifting and substitution over de Bruijn
+//! indices, and universe-level substitution into expressions.
+//! No environment is consulted; delta unfolding and definitional
+//! equality live in the checker, which owns the declarations.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const lean4export = @import("lean4export.zig");
+const Error = lean4export.Error;
+const Name = lean4export.Name;
+const Level = lean4export.Level;
+const ExpressionNode = lean4export.ExpressionNode;
+const Budget = @import("budget.zig");
+const Levels = @import("levels.zig");
+
+alloc: Allocator,
+budget: *Budget,
+levels: Levels,
+
+const Terms = @This();
+
+pub fn create(self: *Terms, expression: ExpressionNode) Error!*const ExpressionNode {
+    const node = try self.alloc.create(ExpressionNode);
+    node.* = expression;
+    return node;
+}
+
+pub fn substituteLevels(
+    self: *Terms,
+    expression: *const ExpressionNode,
+    parameters: []const *const Name,
+    args: []const *const Level,
+) Error!*const ExpressionNode {
+    if (parameters.len == 0) return expression;
+    try self.budget.enter();
+    defer self.budget.leave();
+    return switch (expression.*) {
+        .bound_variable => expression,
+        .sort => |level| try self.create(.{
+            .sort = try self.levels.substitute(level, parameters, args),
+        }),
+        .constant => |constant| blk: {
+            const levels = try self.alloc.alloc(*const Level, constant.levels.len);
+            for (constant.levels, levels) |level, *out| {
+                out.* = try self.levels.substitute(level, parameters, args);
+            }
+            break :blk try self.create(.{ .constant = .{
+                .name = constant.name,
+                .levels = levels,
+            } });
+        },
+        .application => |application| try self.create(.{ .application = .{
+            .function = try self.substituteLevels(application.function, parameters, args),
+            .argument = try self.substituteLevels(application.argument, parameters, args),
+        } }),
+        .lambda => |binder| try self.create(.{
+            .lambda = try self.substituteLevelsInBinder(binder, parameters, args),
+        }),
+        .forall => |binder| try self.create(.{
+            .forall = try self.substituteLevelsInBinder(binder, parameters, args),
+        }),
+        .let => |let_expression| try self.create(.{ .let = .{
+            .name = let_expression.name,
+            .type = try self.substituteLevels(let_expression.type, parameters, args),
+            .value = try self.substituteLevels(let_expression.value, parameters, args),
+            .body = try self.substituteLevels(let_expression.body, parameters, args),
+            .non_dependent = let_expression.non_dependent,
+        } }),
+        .projection, .natural_literal, .string_literal => return error.Unsupported,
+    };
+}
+
+fn substituteLevelsInBinder(
+    self: *Terms,
+    binder: lean4export.Binder,
+    parameters: []const *const Name,
+    args: []const *const Level,
+) Error!lean4export.Binder {
+    return .{
+        .name = binder.name,
+        .type = try self.substituteLevels(binder.type, parameters, args),
+        .body = try self.substituteLevels(binder.body, parameters, args),
+        .binder_info = binder.binder_info,
+    };
+}
+
+pub fn shift(
+    self: *Terms,
+    expression: *const ExpressionNode,
+    delta: u32,
+    cutoff: u32,
+) Error!*const ExpressionNode {
+    if (delta == 0) return expression;
+    try self.budget.enter();
+    defer self.budget.leave();
+    return switch (expression.*) {
+        .bound_variable => |index| if (index >= cutoff)
+            try self.create(.{ .bound_variable = index + delta })
+        else
+            expression,
+        .sort, .constant => expression,
+        .application => |application| try self.create(.{ .application = .{
+            .function = try self.shift(application.function, delta, cutoff),
+            .argument = try self.shift(application.argument, delta, cutoff),
+        } }),
+        .lambda => |binder| try self.create(.{
+            .lambda = try self.shiftBinder(binder, delta, cutoff),
+        }),
+        .forall => |binder| try self.create(.{
+            .forall = try self.shiftBinder(binder, delta, cutoff),
+        }),
+        .let => |let_expression| try self.create(.{ .let = .{
+            .name = let_expression.name,
+            .type = try self.shift(let_expression.type, delta, cutoff),
+            .value = try self.shift(let_expression.value, delta, cutoff),
+            .body = try self.shift(let_expression.body, delta, cutoff + 1),
+            .non_dependent = let_expression.non_dependent,
+        } }),
+        .projection, .natural_literal, .string_literal => return error.Unsupported,
+    };
+}
+
+fn shiftBinder(
+    self: *Terms,
+    binder: lean4export.Binder,
+    delta: u32,
+    cutoff: u32,
+) Error!lean4export.Binder {
+    return .{
+        .name = binder.name,
+        .type = try self.shift(binder.type, delta, cutoff),
+        .body = try self.shift(binder.body, delta, cutoff + 1),
+        .binder_info = binder.binder_info,
+    };
+}
+
+// Replace bound variable `index` by `replacement` (shifted
+// decrement higher bvars. `replacement` is given in the context outside
+// the binder.
+pub fn substitute(
+    self: *Terms,
+    expression: *const ExpressionNode,
+    index: u32,
+    replacement: *const ExpressionNode,
+) Error!*const ExpressionNode {
+    try self.budget.enter();
+    defer self.budget.leave();
+    return switch (expression.*) {
+        .bound_variable => |i| if (i == index)
+            try self.shift(replacement, index, 0)
+        else if (i > index)
+            try self.create(.{ .bound_variable = i - 1 })
+        else
+            expression,
+        .sort, .constant => expression,
+        .application => |application| try self.create(.{ .application = .{
+            .function = try self.substitute(application.function, index, replacement),
+            .argument = try self.substitute(application.argument, index, replacement),
+        } }),
+        .lambda => |binder| try self.create(.{
+            .lambda = try self.substituteBinder(binder, index, replacement),
+        }),
+        .forall => |binder| try self.create(.{
+            .forall = try self.substituteBinder(binder, index, replacement),
+        }),
+        .let => |let_expression| try self.create(.{ .let = .{
+            .name = let_expression.name,
+            .type = try self.substitute(let_expression.type, index, replacement),
+            .value = try self.substitute(let_expression.value, index, replacement),
+            .body = try self.substitute(let_expression.body, index + 1, replacement),
+            .non_dependent = let_expression.non_dependent,
+        } }),
+        .projection, .natural_literal, .string_literal => return error.Unsupported,
+    };
+}
+
+fn substituteBinder(
+    self: *Terms,
+    binder: lean4export.Binder,
+    index: u32,
+    replacement: *const ExpressionNode,
+) Error!lean4export.Binder {
+    return .{
+        .name = binder.name,
+        .type = try self.substitute(binder.type, index, replacement),
+        .body = try self.substitute(binder.body, index + 1, replacement),
+        .binder_info = binder.binder_info,
+    };
+}
