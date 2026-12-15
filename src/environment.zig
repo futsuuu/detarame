@@ -46,26 +46,26 @@ pub const Name = union(enum) {
         }
         return current.* == .anonymous;
     }
+
+    test "Name.is matches a dotted name" {
+        // Lean.ofReduceBool, as used for the native_decide decline.
+        const lean_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "Lean" } };
+        const full: Name = .{ .string = .{ .prefix = &lean_name, .string = "ofReduceBool" } };
+        try std.testing.expect(full.is(&.{ "Lean", "ofReduceBool" }));
+    }
+
+    test "Name.is does not match a suffix alone" {
+        const lean_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "Lean" } };
+        const full: Name = .{ .string = .{ .prefix = &lean_name, .string = "ofReduceBool" } };
+        try std.testing.expect(!full.is(&.{"ofReduceBool"}));
+    }
+
+    test "Name.is does not match a different component" {
+        const lean_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "Lean" } };
+        const full: Name = .{ .string = .{ .prefix = &lean_name, .string = "ofReduceBool" } };
+        try std.testing.expect(!full.is(&.{ "Lean", "trustCompiler" }));
+    }
 };
-
-test "Name.is matches a dotted name" {
-    // Lean.ofReduceBool, as used for the native_decide decline.
-    const lean_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "Lean" } };
-    const full: Name = .{ .string = .{ .prefix = &lean_name, .string = "ofReduceBool" } };
-    try std.testing.expect(full.is(&.{ "Lean", "ofReduceBool" }));
-}
-
-test "Name.is does not match a suffix alone" {
-    const lean_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "Lean" } };
-    const full: Name = .{ .string = .{ .prefix = &lean_name, .string = "ofReduceBool" } };
-    try std.testing.expect(!full.is(&.{"ofReduceBool"}));
-}
-
-test "Name.is does not match a different component" {
-    const lean_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "Lean" } };
-    const full: Name = .{ .string = .{ .prefix = &lean_name, .string = "ofReduceBool" } };
-    try std.testing.expect(!full.is(&.{ "Lean", "trustCompiler" }));
-}
 
 pub const anonymous_name: Name = .anonymous;
 
