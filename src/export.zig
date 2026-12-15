@@ -262,12 +262,12 @@ const Line = struct {
 
     fn payloadCount(self: *const Line) usize {
         var n: usize = 0;
-        inline for (@typeInfo(Line).@"struct".fields) |f| {
-            if (comptime !std.mem.eql(u8, f.name, "ie") and
-                !std.mem.eql(u8, f.name, "in") and
-                !std.mem.eql(u8, f.name, "il"))
+        inline for (@typeInfo(Line).@"struct".field_names) |name| {
+            if (comptime !std.mem.eql(u8, name, "ie") and
+                !std.mem.eql(u8, name, "in") and
+                !std.mem.eql(u8, name, "il"))
             {
-                if (@field(self, f.name) != null) n += 1;
+                if (@field(self, name) != null) n += 1;
             }
         }
         return n;
@@ -874,7 +874,7 @@ test "escaped name strings survive the scratch reset" {
 test "deeply nested hints value declines instead of overflowing" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const deep = "{\"def\":{\"all\":[],\"hints\":" ++ "[" ** 300 ++ "]" ** 300 ++
+    const deep = "{\"def\":{\"all\":[],\"hints\":" ++ @as([300]u8, @splat('[')) ++ @as([300]u8, @splat(']')) ++
         ",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":0,\"value\":0}}\n";
     try std.testing.expectError(
         error.Unsupported,
