@@ -13,7 +13,7 @@ jobs:
       - uses: DeterminateSystems/nix-installer-action@main
 
       - name: Check formatting
-        run: nix develop --command zig fmt --check src build.zig bench_json.zig
+        run: nix develop --command zig fmt --check src build.zig
 
       - name: Run tests
         run: nix develop --command zig build test
