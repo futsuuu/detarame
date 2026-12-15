@@ -22,6 +22,7 @@ const ExpressionNode = lean4export.ExpressionNode;
 const Budget = @import("budget.zig");
 const Levels = @import("levels.zig");
 const Terms = @import("terms.zig");
+const helpers = @import("test_helpers.zig");
 
 const DeclarationInfo = struct {
     kind: lean4export.DeclarationKind,
@@ -550,38 +551,6 @@ test "self reference rejects, inductive declines" {
     ));
 }
 
-test "level equality: max commutes, imax collapses at zero" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const environment = try lean4export.parse(arena.allocator(), meta_line);
-    var checker = try Checker.init(arena.allocator(), &environment);
-
-    const u_name: Name = .{ .string = .{
-        .prefix = &lean4export.anonymous_name,
-        .string = "u",
-    } };
-    const v_name: Name = .{ .string = .{
-        .prefix = &lean4export.anonymous_name,
-        .string = "v",
-    } };
-    const zero: Level = .zero;
-    const one: Level = .{ .successor = &zero };
-    const u: Level = .{ .parameter = &u_name };
-    const v: Level = .{ .parameter = &v_name };
-    const max_uv: Level = .{ .max = .{ .lhs = &u, .rhs = &v } };
-    const max_vu: Level = .{ .max = .{ .lhs = &v, .rhs = &u } };
-    try std.testing.expect(try checker.levels.definitionallyEqual(&max_uv, &max_vu));
-    // imax u 0 = 0, imax u 1 = max u 1
-    const imax_u0: Level = .{ .imax = .{ .lhs = &u, .rhs = &zero } };
-    try std.testing.expect(try checker.levels.definitionallyEqual(&imax_u0, &zero));
-    const imax_u1: Level = .{ .imax = .{ .lhs = &u, .rhs = &one } };
-    const max_u1: Level = .{ .max = .{ .lhs = &u, .rhs = &one } };
-    try std.testing.expect(try checker.levels.definitionallyEqual(&imax_u1, &max_u1));
-    // max u 1 != succ u
-    const succ_u: Level = .{ .successor = &u };
-    try std.testing.expect(!try checker.levels.definitionallyEqual(&max_u1, &succ_u));
-}
-
 // Example tests for the checker's internals. Expressions are built
 // directly as nodes; the Lean reading of each example is in the test
 // name or a short comment.
@@ -599,159 +568,28 @@ fn testChecker(alloc: Allocator) !Checker {
     return Checker.init(alloc, environment);
 }
 
-fn testName(alloc: Allocator, string: []const u8) !*const Name {
-    const name = try alloc.create(Name);
-    name.* = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = string } };
-    return name;
-}
-
-fn testExpression(alloc: Allocator, expression: ExpressionNode) !*const ExpressionNode {
-    const node = try alloc.create(ExpressionNode);
-    node.* = expression;
-    return node;
-}
-
-fn testLevel(alloc: Allocator, level: Level) !*const Level {
-    const node = try alloc.create(Level);
-    node.* = level;
-    return node;
-}
-
-// Sort 0 is Prop, Sort 1 is Type 0.
-fn testSort(alloc: Allocator, level: u32) !*const ExpressionNode {
-    var current: *const Level = &lean4export.zero_level;
-    for (0..level) |_| current = try testLevel(alloc, .{ .successor = current });
-    return testExpression(alloc, .{ .sort = current });
-}
-
-fn testConstant(alloc: Allocator, name: *const Name) !*const ExpressionNode {
-    return testExpression(alloc, .{ .constant = .{ .name = name, .levels = &.{} } });
-}
-
-fn testBinder(
-    alloc: Allocator,
-    name: *const Name,
-    binder_type: *const ExpressionNode,
-    body: *const ExpressionNode,
-) lean4export.Binder {
-    _ = alloc;
-    return .{ .name = name, .type = binder_type, .body = body, .binder_info = .default };
-}
-
-test "level equality: max absorbs successor, parameters are not constants" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    var checker = try testChecker(alloc);
-
-    const u_name = try testName(alloc, "u");
-    const zero: *const Level = &lean4export.zero_level;
-    const one = try testLevel(alloc, .{ .successor = zero });
-    const u = try testLevel(alloc, .{ .parameter = u_name });
-    const successor_u = try testLevel(alloc, .{ .successor = u });
-    // max u (u + 1) = u + 1, but u != u + 1 and max u 1 != 1.
-    const max_u_successor_u = try testLevel(alloc, .{ .max = .{ .lhs = u, .rhs = successor_u } });
-    try std.testing.expect(try checker.levels.definitionallyEqual(max_u_successor_u, successor_u));
-    try std.testing.expect(!try checker.levels.definitionallyEqual(u, successor_u));
-    const max_u_one = try testLevel(alloc, .{ .max = .{ .lhs = u, .rhs = one } });
-    try std.testing.expect(!try checker.levels.definitionallyEqual(max_u_one, one));
-    // imax 0 u = u, but imax 1 u != max 1 u: at u = 0 the imax
-    // collapses to 0 while the max stays 1.
-    const imax_zero_u = try testLevel(alloc, .{ .imax = .{ .lhs = zero, .rhs = u } });
-    try std.testing.expect(try checker.levels.definitionallyEqual(imax_zero_u, u));
-    const imax_one_u = try testLevel(alloc, .{ .imax = .{ .lhs = one, .rhs = u } });
-    const max_one_u = try testLevel(alloc, .{ .max = .{ .lhs = one, .rhs = u } });
-    try std.testing.expect(!try checker.levels.definitionallyEqual(imax_one_u, max_one_u));
-}
-
-test "substituteLevel instantiates universe parameters" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    var checker = try testChecker(alloc);
-
-    // Sort.{u} at u := 1 is Sort 1; an unlisted parameter stays.
-    const u_name = try testName(alloc, "u");
-    const v_name = try testName(alloc, "v");
-    const u = try testLevel(alloc, .{ .parameter = u_name });
-    const v = try testLevel(alloc, .{ .parameter = v_name });
-    const one = try testLevel(alloc, .{ .successor = &lean4export.zero_level });
-    const max_u_v = try testLevel(alloc, .{ .max = .{ .lhs = u, .rhs = v } });
-    const substituted = try checker.levels.substitute(max_u_v, &.{u_name}, &.{one});
-    const expected = try testLevel(alloc, .{ .max = .{ .lhs = one, .rhs = v } });
-    try std.testing.expect(try checker.levels.definitionallyEqual(substituted, expected));
-}
-
-test "shift leaves bound variables below the cutoff alone" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    var checker = try testChecker(alloc);
-
-    // Under one binder, #0 is the binder's variable and #1 is free:
-    // shifting by 1 turns (fun x => #0 #1) into (fun x => #0 #2).
-    const x_name = try testName(alloc, "x");
-    const prop = try testSort(alloc, 0);
-    const bound_zero = try testExpression(alloc, .{ .bound_variable = 0 });
-    const bound_one = try testExpression(alloc, .{ .bound_variable = 1 });
-    const applied = try testExpression(alloc, .{
-        .application = .{ .function = bound_zero, .argument = bound_one },
-    });
-    const lambda = try testExpression(alloc, .{
-        .lambda = testBinder(alloc, x_name, prop, applied),
-    });
-    const shifted = try checker.terms.shift(lambda, 1, 0);
-    try std.testing.expectEqual(@as(u64, 0), shifted.lambda.body.application.function.bound_variable);
-    try std.testing.expectEqual(@as(u64, 2), shifted.lambda.body.application.argument.bound_variable);
-}
-
-test "substitute does not capture free variables under a binder" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    var checker = try testChecker(alloc);
-
-    // Substituting #0 (a free variable) for x in (fun y => x) must
-    // shift it past y: the result is (fun y => #1), not (fun y => #0)
-    // which would mean (fun y => y).
-    const y_name = try testName(alloc, "y");
-    const prop = try testSort(alloc, 0);
-    const bound_one = try testExpression(alloc, .{ .bound_variable = 1 });
-    const lambda = try testExpression(alloc, .{
-        .lambda = testBinder(alloc, y_name, prop, bound_one),
-    });
-    const bound_zero = try testExpression(alloc, .{ .bound_variable = 0 });
-    const substituted = try checker.terms.substitute(lambda, 0, bound_zero);
-    try std.testing.expectEqual(@as(u64, 1), substituted.lambda.body.bound_variable);
-
-    // Variables above the substituted index move down by one.
-    const bound_two = try testExpression(alloc, .{ .bound_variable = 2 });
-    const decremented = try checker.terms.substitute(bound_two, 0, bound_zero);
-    try std.testing.expectEqual(@as(u64, 1), decremented.bound_variable);
-}
-
 test "weakHeadNormalForm: beta and zeta reduce, non-dependent let stays" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
     var checker = try testChecker(alloc);
 
-    const x_name = try testName(alloc, "x");
-    const a_name = try testName(alloc, "a");
-    const prop = try testSort(alloc, 0);
-    const bound_zero = try testExpression(alloc, .{ .bound_variable = 0 });
-    const identity = try testExpression(alloc, .{
-        .lambda = testBinder(alloc, x_name, prop, bound_zero),
+    const x_name = try helpers.name(alloc, "x");
+    const a_name = try helpers.name(alloc, "a");
+    const prop = try helpers.sort(alloc, 0);
+    const bound_zero = try helpers.expression(alloc, .{ .bound_variable = 0 });
+    const identity = try helpers.expression(alloc, .{
+        .lambda = helpers.binder(x_name, prop, bound_zero),
     });
-    const a = try testConstant(alloc, a_name);
+    const a = try helpers.constant(alloc, a_name);
     // (fun x => x) a reduces to a.
-    const applied = try testExpression(alloc, .{
+    const applied = try helpers.expression(alloc, .{
         .application = .{ .function = identity, .argument = a },
     });
     try std.testing.expectEqual(a, try checker.weakHeadNormalForm(applied));
 
     // let x : Prop := a; x reduces to a (zeta).
-    const let_expression = try testExpression(alloc, .{ .let = .{
+    const let_expression = try helpers.expression(alloc, .{ .let = .{
         .name = x_name,
         .type = prop,
         .value = a,
@@ -761,7 +599,7 @@ test "weakHeadNormalForm: beta and zeta reduce, non-dependent let stays" {
     try std.testing.expectEqual(a, try checker.weakHeadNormalForm(let_expression));
 
     // A non-dependent let is not unfolded at the head.
-    const non_dependent_let = try testExpression(alloc, .{ .let = .{
+    const non_dependent_let = try helpers.expression(alloc, .{ .let = .{
         .name = x_name,
         .type = prop,
         .value = a,
@@ -778,7 +616,7 @@ test "weakHeadNormalForm: delta unfolds definitions, not axioms or theorems" {
     var checker = try testChecker(alloc);
 
     // def answer : Prop := Prop unfolds; axiom/theorem do not.
-    const prop = try testSort(alloc, 0);
+    const prop = try helpers.sort(alloc, 0);
     const cases = [_]struct { name: []const u8, kind: lean4export.DeclarationKind, unfolds: bool }{
         .{ .name = "answer", .kind = .definition, .unfolds = true },
         .{ .name = "assumed", .kind = .axiom, .unfolds = false },
@@ -786,7 +624,7 @@ test "weakHeadNormalForm: delta unfolds definitions, not axioms or theorems" {
         .{ .name = "hidden", .kind = .@"opaque", .unfolds = false },
     };
     for (cases) |case| {
-        const name = try testName(alloc, case.name);
+        const name = try helpers.name(alloc, case.name);
         try checker.declarations.put(name, .{
             .kind = case.kind,
             .level_parameters = &.{},
@@ -794,7 +632,7 @@ test "weakHeadNormalForm: delta unfolds definitions, not axioms or theorems" {
             .value = prop,
             .is_unsafe = false,
         });
-        const constant = try testConstant(alloc, name);
+        const constant = try helpers.constant(alloc, name);
         const normal_form = try checker.weakHeadNormalForm(constant);
         try std.testing.expectEqual(case.unfolds, normal_form == prop);
     }
@@ -807,16 +645,16 @@ test "definitionallyEqual: eta for functions" {
     var checker = try testChecker(alloc);
 
     // f and (fun x => f x) are definitionally equal.
-    const f_name = try testName(alloc, "f");
-    const x_name = try testName(alloc, "x");
-    const prop = try testSort(alloc, 0);
-    const f = try testConstant(alloc, f_name);
-    const bound_zero = try testExpression(alloc, .{ .bound_variable = 0 });
-    const f_applied = try testExpression(alloc, .{
+    const f_name = try helpers.name(alloc, "f");
+    const x_name = try helpers.name(alloc, "x");
+    const prop = try helpers.sort(alloc, 0);
+    const f = try helpers.constant(alloc, f_name);
+    const bound_zero = try helpers.expression(alloc, .{ .bound_variable = 0 });
+    const f_applied = try helpers.expression(alloc, .{
         .application = .{ .function = f, .argument = bound_zero },
     });
-    const eta_expanded = try testExpression(alloc, .{
-        .lambda = testBinder(alloc, x_name, prop, f_applied),
+    const eta_expanded = try helpers.expression(alloc, .{
+        .lambda = helpers.binder(x_name, prop, f_applied),
     });
     try std.testing.expect(try checker.definitionallyEqual(f, eta_expanded));
     try std.testing.expect(try checker.definitionallyEqual(eta_expanded, f));
@@ -830,10 +668,10 @@ test "definitionallyEqual: proof irrelevance only inside Prop" {
 
     // axiom p : Prop; axiom h1 : p; axiom h2 : p  -- h1 and h2 are
     // definitionally equal. Two elements of a Type are not.
-    const prop = try testSort(alloc, 0);
-    const type_zero = try testSort(alloc, 1);
-    const p_name = try testName(alloc, "p");
-    const p = try testConstant(alloc, p_name);
+    const prop = try helpers.sort(alloc, 0);
+    const type_zero = try helpers.sort(alloc, 1);
+    const p_name = try helpers.name(alloc, "p");
+    const p = try helpers.constant(alloc, p_name);
     try checker.declarations.put(p_name, .{
         .kind = .axiom,
         .level_parameters = &.{},
@@ -844,7 +682,7 @@ test "definitionallyEqual: proof irrelevance only inside Prop" {
     var proofs: [2]*const ExpressionNode = undefined;
     var elements: [2]*const ExpressionNode = undefined;
     for ([_][]const u8{ "h1", "h2" }, 0..) |name_string, i| {
-        const name = try testName(alloc, name_string);
+        const name = try helpers.name(alloc, name_string);
         try checker.declarations.put(name, .{
             .kind = .axiom,
             .level_parameters = &.{},
@@ -852,10 +690,10 @@ test "definitionallyEqual: proof irrelevance only inside Prop" {
             .value = null,
             .is_unsafe = false,
         });
-        proofs[i] = try testConstant(alloc, name);
+        proofs[i] = try helpers.constant(alloc, name);
     }
     for ([_][]const u8{ "a", "b" }, 0..) |name_string, i| {
-        const name = try testName(alloc, name_string);
+        const name = try helpers.name(alloc, name_string);
         try checker.declarations.put(name, .{
             .kind = .axiom,
             .level_parameters = &.{},
@@ -863,7 +701,7 @@ test "definitionallyEqual: proof irrelevance only inside Prop" {
             .value = null,
             .is_unsafe = false,
         });
-        elements[i] = try testConstant(alloc, name);
+        elements[i] = try helpers.constant(alloc, name);
     }
     try std.testing.expect(try checker.definitionallyEqual(proofs[0], proofs[1]));
     try std.testing.expect(!try checker.definitionallyEqual(elements[0], elements[1]));
@@ -876,10 +714,10 @@ test "infer: pi into a proposition is a proposition, Sort u lives in Sort (u+1)"
     var checker = try testChecker(alloc);
 
     // axiom p : Prop. (h : p) -> p : Prop, and Prop : Type 0.
-    const prop = try testSort(alloc, 0);
-    const p_name = try testName(alloc, "p");
-    const h_name = try testName(alloc, "h");
-    const p = try testConstant(alloc, p_name);
+    const prop = try helpers.sort(alloc, 0);
+    const p_name = try helpers.name(alloc, "p");
+    const h_name = try helpers.name(alloc, "h");
+    const p = try helpers.constant(alloc, p_name);
     try checker.declarations.put(p_name, .{
         .kind = .axiom,
         .level_parameters = &.{},
@@ -887,13 +725,13 @@ test "infer: pi into a proposition is a proposition, Sort u lives in Sort (u+1)"
         .value = null,
         .is_unsafe = false,
     });
-    const pi = try testExpression(alloc, .{
-        .forall = testBinder(alloc, h_name, p, p),
+    const pi = try helpers.expression(alloc, .{
+        .forall = helpers.binder(h_name, p, p),
     });
     const pi_type = try checker.infer(pi);
     try std.testing.expect(try checker.definitionallyEqual(pi_type, prop));
 
-    const type_zero = try testSort(alloc, 1);
+    const type_zero = try helpers.sort(alloc, 1);
     const prop_type = try checker.infer(prop);
     try std.testing.expect(try checker.definitionallyEqual(prop_type, type_zero));
 }
@@ -905,14 +743,14 @@ test "infer: constant instantiates universe levels, wrong arity rejects" {
     var checker = try testChecker(alloc);
 
     // axiom id.{u} : Sort u -> Sort u. id.{1} : Type 0 -> Type 0.
-    const u_name = try testName(alloc, "u");
-    const x_name = try testName(alloc, "x");
-    const u = try testLevel(alloc, .{ .parameter = u_name });
-    const sort_u = try testExpression(alloc, .{ .sort = u });
-    const id_type = try testExpression(alloc, .{
-        .forall = testBinder(alloc, x_name, sort_u, sort_u),
+    const u_name = try helpers.name(alloc, "u");
+    const x_name = try helpers.name(alloc, "x");
+    const u = try helpers.level(alloc, .{ .parameter = u_name });
+    const sort_u = try helpers.expression(alloc, .{ .sort = u });
+    const id_type = try helpers.expression(alloc, .{
+        .forall = helpers.binder(x_name, sort_u, sort_u),
     });
-    const id_name = try testName(alloc, "id");
+    const id_name = try helpers.name(alloc, "id");
     try checker.declarations.put(id_name, .{
         .kind = .axiom,
         .level_parameters = &.{u_name},
@@ -920,19 +758,19 @@ test "infer: constant instantiates universe levels, wrong arity rejects" {
         .value = null,
         .is_unsafe = false,
     });
-    const one = try testLevel(alloc, .{ .successor = &lean4export.zero_level });
+    const one = try helpers.level(alloc, .{ .successor = &lean4export.zero_level });
     const levels = try alloc.alloc(*const Level, 1);
     levels[0] = one;
-    const id_at_one = try testExpression(alloc, .{
+    const id_at_one = try helpers.expression(alloc, .{
         .constant = .{ .name = id_name, .levels = levels },
     });
-    const type_zero = try testSort(alloc, 1);
-    const expected = try testExpression(alloc, .{
-        .forall = testBinder(alloc, x_name, type_zero, type_zero),
+    const type_zero = try helpers.sort(alloc, 1);
+    const expected = try helpers.expression(alloc, .{
+        .forall = helpers.binder(x_name, type_zero, type_zero),
     });
     try std.testing.expect(try checker.definitionallyEqual(try checker.infer(id_at_one), expected));
 
-    const id_without_levels = try testConstant(alloc, id_name);
+    const id_without_levels = try helpers.constant(alloc, id_name);
     try std.testing.expectError(error.Invalid, checker.infer(id_without_levels));
 }
 
@@ -942,17 +780,17 @@ test "checkSupported declines projections even under a binder" {
     const alloc = arena.allocator();
     var checker = try testChecker(alloc);
 
-    const x_name = try testName(alloc, "x");
-    const structure_name = try testName(alloc, "Point");
-    const prop = try testSort(alloc, 0);
-    const bound_zero = try testExpression(alloc, .{ .bound_variable = 0 });
-    const projection = try testExpression(alloc, .{ .projection = .{
+    const x_name = try helpers.name(alloc, "x");
+    const structure_name = try helpers.name(alloc, "Point");
+    const prop = try helpers.sort(alloc, 0);
+    const bound_zero = try helpers.expression(alloc, .{ .bound_variable = 0 });
+    const projection = try helpers.expression(alloc, .{ .projection = .{
         .type_name = structure_name,
         .index = 0,
         .structure = bound_zero,
     } });
-    const lambda = try testExpression(alloc, .{
-        .lambda = testBinder(alloc, x_name, prop, projection),
+    const lambda = try helpers.expression(alloc, .{
+        .lambda = helpers.binder(x_name, prop, projection),
     });
     var visited: std.AutoHashMap(*const ExpressionNode, void) = .init(alloc);
     try std.testing.expectError(error.Unsupported, checker.checkSupported(lambda, &visited));
@@ -964,7 +802,7 @@ test "nameIs matches dotted names component by component" {
     const alloc = arena.allocator();
 
     // Lean.ofReduceBool, as used for the native_decide decline.
-    const lean_name = try testName(alloc, "Lean");
+    const lean_name = try helpers.name(alloc, "Lean");
     const full = try alloc.create(Name);
     full.* = .{ .string = .{ .prefix = lean_name, .string = "ofReduceBool" } };
     try std.testing.expect(nameIs(full, &.{ "Lean", "ofReduceBool" }));
