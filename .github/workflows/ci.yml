@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Check formatting
+        run: nix develop --command zig fmt --check src build.zig bench_json.zig
+
+      - name: Run tests
+        run: nix develop --command zig build test
+
+      - name: Build the package
+        run: nix build
