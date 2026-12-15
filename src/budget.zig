@@ -5,8 +5,8 @@
 //! Budget is shared by the level, term and checker operations of a
 //! single check, so the limits apply to the whole run.
 
-const lean4export = @import("lean4export.zig");
-const Error = lean4export.Error;
+const types = @import("types.zig");
+const Error = types.Error;
 
 const max_depth = 8192;
 const fuel_limit: u64 = 50_000_000;

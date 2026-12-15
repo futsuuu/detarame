@@ -4,10 +4,10 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const lean4export = @import("lean4export.zig");
-const Error = lean4export.Error;
-const Name = lean4export.Name;
-const Level = lean4export.Level;
+const types = @import("types.zig");
+const Error = types.Error;
+const Name = types.Name;
+const Level = types.Level;
 const Budget = @import("budget.zig");
 
 alloc: Allocator,
@@ -162,7 +162,7 @@ test definitionallyEqual {
     defer arena.deinit();
     var budget: Budget = .{};
     var levels: Levels = .{ .alloc = arena.allocator(), .budget = &budget };
-    const u_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "u" } };
+    const u_name: Name = .{ .string = .{ .prefix = &types.anonymous_name, .string = "u" } };
     const u: Level = .{ .parameter = &u_name };
     const zero: Level = .zero;
     const one: Level = .{ .successor = &zero };
@@ -180,9 +180,9 @@ test "max commutes" {
     defer arena.deinit();
     var budget: Budget = .{};
     var levels: Levels = .{ .alloc = arena.allocator(), .budget = &budget };
-    const u_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "u" } };
+    const u_name: Name = .{ .string = .{ .prefix = &types.anonymous_name, .string = "u" } };
     const u: Level = .{ .parameter = &u_name };
-    const v_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "v" } };
+    const v_name: Name = .{ .string = .{ .prefix = &types.anonymous_name, .string = "v" } };
     const v: Level = .{ .parameter = &v_name };
     const max_u_v: Level = .{ .max = .{ .lhs = &u, .rhs = &v } };
     const max_v_u: Level = .{ .max = .{ .lhs = &v, .rhs = &u } };
@@ -194,7 +194,7 @@ test "max u 1 is not u + 1" {
     defer arena.deinit();
     var budget: Budget = .{};
     var levels: Levels = .{ .alloc = arena.allocator(), .budget = &budget };
-    const u_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "u" } };
+    const u_name: Name = .{ .string = .{ .prefix = &types.anonymous_name, .string = "u" } };
     const u: Level = .{ .parameter = &u_name };
     const zero: Level = .zero;
     const one: Level = .{ .successor = &zero };
@@ -208,7 +208,7 @@ test "max absorbs a successor: max u (u + 1) = u + 1" {
     defer arena.deinit();
     var budget: Budget = .{};
     var levels: Levels = .{ .alloc = arena.allocator(), .budget = &budget };
-    const u_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "u" } };
+    const u_name: Name = .{ .string = .{ .prefix = &types.anonymous_name, .string = "u" } };
     const u: Level = .{ .parameter = &u_name };
     const successor_u: Level = .{ .successor = &u };
     const max_u_successor_u: Level = .{ .max = .{ .lhs = &u, .rhs = &successor_u } };
@@ -220,7 +220,7 @@ test "a parameter is not its successor: u is not u + 1" {
     defer arena.deinit();
     var budget: Budget = .{};
     var levels: Levels = .{ .alloc = arena.allocator(), .budget = &budget };
-    const u_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "u" } };
+    const u_name: Name = .{ .string = .{ .prefix = &types.anonymous_name, .string = "u" } };
     const u: Level = .{ .parameter = &u_name };
     const successor_u: Level = .{ .successor = &u };
     try std.testing.expect(!try levels.definitionallyEqual(&u, &successor_u));
@@ -231,7 +231,7 @@ test "max u 1 is not 1" {
     defer arena.deinit();
     var budget: Budget = .{};
     var levels: Levels = .{ .alloc = arena.allocator(), .budget = &budget };
-    const u_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "u" } };
+    const u_name: Name = .{ .string = .{ .prefix = &types.anonymous_name, .string = "u" } };
     const u: Level = .{ .parameter = &u_name };
     const zero: Level = .zero;
     const one: Level = .{ .successor = &zero };
@@ -244,7 +244,7 @@ test "imax 0 u = u" {
     defer arena.deinit();
     var budget: Budget = .{};
     var levels: Levels = .{ .alloc = arena.allocator(), .budget = &budget };
-    const u_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "u" } };
+    const u_name: Name = .{ .string = .{ .prefix = &types.anonymous_name, .string = "u" } };
     const u: Level = .{ .parameter = &u_name };
     const zero: Level = .zero;
     const imax_zero_u: Level = .{ .imax = .{ .lhs = &zero, .rhs = &u } };
@@ -256,7 +256,7 @@ test "imax 1 u is not max 1 u" {
     defer arena.deinit();
     var budget: Budget = .{};
     var levels: Levels = .{ .alloc = arena.allocator(), .budget = &budget };
-    const u_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "u" } };
+    const u_name: Name = .{ .string = .{ .prefix = &types.anonymous_name, .string = "u" } };
     const u: Level = .{ .parameter = &u_name };
     const zero: Level = .zero;
     const one: Level = .{ .successor = &zero };
@@ -301,9 +301,9 @@ test substitute {
     defer arena.deinit();
     var budget: Budget = .{};
     var levels: Levels = .{ .alloc = arena.allocator(), .budget = &budget };
-    const u_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "u" } };
+    const u_name: Name = .{ .string = .{ .prefix = &types.anonymous_name, .string = "u" } };
     const u: Level = .{ .parameter = &u_name };
-    const v_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "v" } };
+    const v_name: Name = .{ .string = .{ .prefix = &types.anonymous_name, .string = "v" } };
     const v: Level = .{ .parameter = &v_name };
     const zero: Level = .zero;
     const one: Level = .{ .successor = &zero };

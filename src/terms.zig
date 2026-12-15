@@ -5,11 +5,11 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const lean4export = @import("lean4export.zig");
-const Error = lean4export.Error;
-const Name = lean4export.Name;
-const Level = lean4export.Level;
-const ExpressionNode = lean4export.ExpressionNode;
+const types = @import("types.zig");
+const Error = types.Error;
+const Name = types.Name;
+const Level = types.Level;
+const ExpressionNode = types.ExpressionNode;
 const Budget = @import("budget.zig");
 const Levels = @import("levels.zig");
 
@@ -72,10 +72,10 @@ pub fn substituteLevels(
 
 fn substituteLevelsInBinder(
     self: *Terms,
-    binder: lean4export.Binder,
+    binder: types.Binder,
     parameters: []const *const Name,
     args: []const *const Level,
-) Error!lean4export.Binder {
+) Error!types.Binder {
     return .{
         .name = binder.name,
         .type = try self.substituteLevels(binder.type, parameters, args),
@@ -131,8 +131,8 @@ test shift {
     };
     // Under one binder, #0 is the binder's variable and #1 is
     // free: shifting (fun x => #0 #1) by 1 gives (fun x => #0 #2).
-    const x_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "x" } };
-    const prop: ExpressionNode = .{ .sort = &lean4export.zero_level };
+    const x_name: Name = .{ .string = .{ .prefix = &types.anonymous_name, .string = "x" } };
+    const prop: ExpressionNode = .{ .sort = &types.zero_level };
     const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
     const bound_one: ExpressionNode = .{ .bound_variable = 1 };
     const applied: ExpressionNode = .{
@@ -151,10 +151,10 @@ test shift {
 
 fn shiftBinder(
     self: *Terms,
-    binder: lean4export.Binder,
+    binder: types.Binder,
     delta: u32,
     cutoff: u32,
-) Error!lean4export.Binder {
+) Error!types.Binder {
     return .{
         .name = binder.name,
         .type = try self.shift(binder.type, delta, cutoff),
@@ -215,8 +215,8 @@ test substitute {
     // Substituting #0 (a free variable) for x in (fun y => x) must
     // shift it past y: the result is (fun y => #1), not (fun y => #0)
     // which would mean (fun y => y).
-    const y_name: Name = .{ .string = .{ .prefix = &lean4export.anonymous_name, .string = "y" } };
-    const prop: ExpressionNode = .{ .sort = &lean4export.zero_level };
+    const y_name: Name = .{ .string = .{ .prefix = &types.anonymous_name, .string = "y" } };
+    const prop: ExpressionNode = .{ .sort = &types.zero_level };
     const bound_one: ExpressionNode = .{ .bound_variable = 1 };
     const lambda: ExpressionNode = .{ .lambda = .{
         .name = &y_name,
@@ -246,10 +246,10 @@ test "substitute moves variables above the index down by one" {
 
 fn substituteBinder(
     self: *Terms,
-    binder: lean4export.Binder,
+    binder: types.Binder,
     index: u32,
     replacement: *const ExpressionNode,
-) Error!lean4export.Binder {
+) Error!types.Binder {
     return .{
         .name = binder.name,
         .type = try self.substitute(binder.type, index, replacement),
