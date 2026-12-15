@@ -1,4 +1,4 @@
-// Throwaway benchmark: export.parse (std.json typed + SoA) vs typed-only vs dynamic Value.
+// Throwaway benchmark: export.parse (std.json typed + node graph) vs typed-only vs dynamic Value.
 // Usage: zig build-exe -O ReleaseFast bench_json.zig -- <mode> <file> <iters>
 //   mode = export | typed | value
 const std = @import("std");
@@ -136,7 +136,7 @@ pub fn main(init: std.process.Init) !void {
         const a = arena.allocator();
         if (std.mem.eql(u8, mode, "export")) {
             const env = try export_mod.parse(a, src);
-            total += env.expr_kind.len + env.decls.len;
+            total += env.exprs.len + env.decls.len;
         } else if (std.mem.eql(u8, mode, "typed")) {
             var lines = std.mem.splitScalar(u8, src, '\n');
             while (lines.next()) |line| {
