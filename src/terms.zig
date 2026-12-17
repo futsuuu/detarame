@@ -116,6 +116,136 @@ test "substitute moves variables above the index down by one" {
     try std.testing.expectEqual(@as(u64, 1), substituted.bound_variable);
 }
 
+/// Replace bound variables `0 .. replacements.len` at once:
+/// `replacements[i]` replaces bound variable `i` and is given in
+/// the context the result lives in, which may have a different
+/// number of binders than the expression's context. Every free
+/// bound variable of the expression must be covered; one beyond
+/// the replacements declines instead of guessing its target.
+pub fn substituteMany(
+    self: *Terms,
+    expression: *const ExpressionNode,
+    replacements: []const *const ExpressionNode,
+) Error!*const ExpressionNode {
+    return self.substituteManyUnder(expression, replacements, 0);
+}
+
+fn substituteManyUnder(
+    self: *Terms,
+    expression: *const ExpressionNode,
+    replacements: []const *const ExpressionNode,
+    depth: u32,
+) Error!*const ExpressionNode {
+    try self.budget.enter();
+    defer self.budget.leave();
+    return switch (expression.*) {
+        .bound_variable => |index| blk: {
+            if (index < depth) break :blk expression;
+            const outer = index - depth;
+            if (outer >= replacements.len) return error.Unsupported;
+            break :blk try self.shift(replacements[@intCast(outer)], depth, 0);
+        },
+        .sort, .constant => expression,
+        .application => |application| try self.create(.{ .application = .{
+            .function = try self.substituteManyUnder(application.function, replacements, depth),
+            .argument = try self.substituteManyUnder(application.argument, replacements, depth),
+        } }),
+        .lambda => |binder| try self.create(.{
+            .lambda = try self.substituteManyInBinder(binder, replacements, depth),
+        }),
+        .forall => |binder| try self.create(.{
+            .forall = try self.substituteManyInBinder(binder, replacements, depth),
+        }),
+        .let => |let_expression| try self.create(.{ .let = .{
+            .name = let_expression.name,
+            .type = try self.substituteManyUnder(let_expression.type, replacements, depth),
+            .value = try self.substituteManyUnder(let_expression.value, replacements, depth),
+            .body = try self.substituteManyUnder(let_expression.body, replacements, depth + 1),
+            .non_dependent = let_expression.non_dependent,
+        } }),
+        .projection, .natural_literal, .string_literal => return error.Unsupported,
+    };
+}
+
+fn substituteManyInBinder(
+    self: *Terms,
+    binder: Binder,
+    replacements: []const *const ExpressionNode,
+    depth: u32,
+) Error!Binder {
+    return .{
+        .name = binder.name,
+        .type = try self.substituteManyUnder(binder.type, replacements, depth),
+        .body = try self.substituteManyUnder(binder.body, replacements, depth + 1),
+        .binder_info = binder.binder_info,
+    };
+}
+
+test substituteMany {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var budget: Budget = .{};
+    var terms: Terms = .{
+        .alloc = arena.allocator(),
+        .budget = &budget,
+        .levels = .{ .alloc = arena.allocator(), .budget = &budget },
+    };
+    // In a context of two binders, #1 applied to #0. Moving it
+    // under three binders where those variables are #2 and #0
+    // gives #2 applied to #0.
+    const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
+    const bound_one: ExpressionNode = .{ .bound_variable = 1 };
+    const bound_two: ExpressionNode = .{ .bound_variable = 2 };
+    const applied: ExpressionNode = .{
+        .application = .{ .function = &bound_one, .argument = &bound_zero },
+    };
+    const moved = try terms.substituteMany(&applied, &.{ &bound_zero, &bound_two });
+    try std.testing.expectEqual(@as(u64, 2), moved.application.function.bound_variable);
+    try std.testing.expectEqual(@as(u64, 0), moved.application.argument.bound_variable);
+}
+
+test "substituteMany shifts replacements under binders" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var budget: Budget = .{};
+    var terms: Terms = .{
+        .alloc = arena.allocator(),
+        .budget = &budget,
+        .levels = .{ .alloc = arena.allocator(), .budget = &budget },
+    };
+    // (fun y => #1) with #0 replaced by the free variable #0 of
+    // the target context: the replacement must shift past y,
+    // giving (fun y => #1), not (fun y => #0).
+    const y_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "y" } };
+    const prop: ExpressionNode = .{ .sort = &zero_level };
+    const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
+    const bound_one: ExpressionNode = .{ .bound_variable = 1 };
+    const lambda: ExpressionNode = .{ .lambda = .{
+        .name = &y_name,
+        .type = &prop,
+        .body = &bound_one,
+        .binder_info = .default,
+    } };
+    const substituted = try terms.substituteMany(&lambda, &.{&bound_zero});
+    try std.testing.expectEqual(@as(u64, 1), substituted.lambda.body.bound_variable);
+}
+
+test "substituteMany declines a variable it does not cover" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var budget: Budget = .{};
+    var terms: Terms = .{
+        .alloc = arena.allocator(),
+        .budget = &budget,
+        .levels = .{ .alloc = arena.allocator(), .budget = &budget },
+    };
+    const bound_one: ExpressionNode = .{ .bound_variable = 1 };
+    try std.testing.expectError(
+        error.Unsupported,
+        terms.substituteMany(&bound_one, &.{}),
+    );
+}
+
 fn substituteBinder(
     self: *Terms,
     binder: Binder,

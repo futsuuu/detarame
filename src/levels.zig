@@ -60,6 +60,62 @@ pub fn definitionallyEqual(self: *Levels, x: *const Level, y: *const Level) Erro
     return true;
 }
 
+/// Whether `x <= y` for every assignment of the parameters, by
+/// the same case split as `definitionallyEqual`.
+pub fn lessOrEqual(self: *Levels, x: *const Level, y: *const Level) Error!bool {
+    if (x == y) return true;
+    try self.budget.burn();
+    var parameters: std.ArrayList(*const Name) = .empty;
+    try self.collectParameters(x, &parameters);
+    try self.collectParameters(y, &parameters);
+    if (parameters.items.len > 12) return error.Unsupported;
+
+    const subsets = @as(usize, 1) << @intCast(parameters.items.len);
+    for (0..subsets) |mask| {
+        var zero_set: std.ArrayList(*const Name) = .empty;
+        for (parameters.items, 0..) |parameter, i| {
+            if (mask & (@as(usize, 1) << @intCast(i)) != 0)
+                try zero_set.append(self.alloc, parameter);
+        }
+        var x_atoms: std.ArrayList(Atom) = .empty;
+        var y_atoms: std.ArrayList(Atom) = .empty;
+        try self.flatten(x, zero_set.items, 0, &x_atoms);
+        try self.flatten(y, zero_set.items, 0, &y_atoms);
+        if (!atomsLessOrEqual(x_atoms.items, y_atoms.items, zero_set.items)) return false;
+    }
+    return true;
+}
+
+test lessOrEqual {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var budget: Budget = .{};
+    var levels: Levels = .{ .alloc = arena.allocator(), .budget = &budget };
+    const u_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "u" } };
+    const u: Level = .{ .parameter = &u_name };
+    const zero: Level = .zero;
+    const one: Level = .{ .successor = &zero };
+    const successor_u: Level = .{ .successor = &u };
+    // u <= u + 1 and 0 <= u, but 1 <= u fails at u = 0.
+    try std.testing.expect(try levels.lessOrEqual(&u, &successor_u));
+    try std.testing.expect(try levels.lessOrEqual(&zero, &u));
+    try std.testing.expect(!try levels.lessOrEqual(&one, &u));
+}
+
+test "lessOrEqual: imax u 1 is max u 1, so it is not below u" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var budget: Budget = .{};
+    var levels: Levels = .{ .alloc = arena.allocator(), .budget = &budget };
+    const u_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "u" } };
+    const u: Level = .{ .parameter = &u_name };
+    const zero: Level = .zero;
+    const one: Level = .{ .successor = &zero };
+    const imax_u_one: Level = .{ .imax = .{ .lhs = &u, .rhs = &one } };
+    try std.testing.expect(try levels.lessOrEqual(&one, &imax_u_one));
+    try std.testing.expect(!try levels.lessOrEqual(&imax_u_one, &u));
+}
+
 test definitionallyEqual {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
