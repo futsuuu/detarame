@@ -232,6 +232,7 @@ pub const Checker = struct {
     const ConstructorAnalysis = struct {
         constructor: Constructor,
         field_binders: []const Binder,
+        field_sorts: []const *const Level,
         recursive_fields: []const ?RecursiveField,
         /// The constructor result's index arguments, in the
         /// context of the parameters and the fields.
@@ -363,7 +364,6 @@ pub const Checker = struct {
             ConstructorAnalysis,
             inductive.constructors.len,
         );
-        var every_field_is_proof = true;
         for (inductive.constructors, constructors) |constructor, *analysis| {
             analysis.* = try self.analyzeConstructor(
                 inductive_type,
@@ -371,7 +371,6 @@ pub const Checker = struct {
                 result_level,
                 is_prop,
                 constructor,
-                &every_field_is_proof,
             );
         }
         for (inductive.constructors) |constructor| {
@@ -410,11 +409,30 @@ pub const Checker = struct {
         // only unrestricted when the level is always at least 1,
         // or the type is a subsingleton proposition.
         const one_level: Level = .{ .successor = &zero_level };
+        var is_subsingleton = inductive.constructors.len == 0;
+        if (inductive.constructors.len == 1) {
+            is_subsingleton = true;
+            const only = constructors[0];
+            for (only.field_sorts, 0..) |field_sort, field| {
+                if (try self.levels.definitionallyEqual(field_sort, &zero_level))
+                    continue;
+                // A field that is itself an index argument is
+                // already determined by the type, so eliminating
+                // does not extract data from the proof.
+                const field_variable = only.field_binders.len - 1 - field;
+                var is_index = false;
+                for (only.result_index_arguments) |argument| {
+                    if (argument.* == .bound_variable and
+                        argument.bound_variable == field_variable)
+                        is_index = true;
+                }
+                if (!is_index) is_subsingleton = false;
+            }
+        }
         const is_large_eliminator = try self.levels.lessOrEqual(
             &one_level,
             result_level,
-        ) or inductive.constructors.len == 0 or
-            (inductive.constructors.len == 1 and every_field_is_proof);
+        ) or is_subsingleton;
         const motive_level: *const Level = if (is_large_eliminator) blk: {
             if (recursor.level_parameters.len != inductive_type.level_parameters.len + 1 or
                 !namesEqual(
@@ -500,7 +518,6 @@ pub const Checker = struct {
         result_level: *const Level,
         is_prop: bool,
         constructor: Constructor,
-        every_field_is_proof: *bool,
     ) Error!ConstructorAnalysis {
         // The whole type first: this checks every binder type and
         // the result application's arguments.
@@ -522,14 +539,14 @@ pub const Checker = struct {
         }
 
         var field_binders: std.ArrayList(Binder) = .empty;
+        var field_sorts: std.ArrayList(*const Level) = .empty;
         var recursive_fields: std.ArrayList(?RecursiveField) = .empty;
         while (true) {
             const normal_form = try self.weakHeadNormalForm(current);
             if (normal_form.* != .forall) break;
             const field_binder = normal_form.forall;
             const field_sort = try self.inferSort(field_binder.type);
-            if (!try self.levels.definitionallyEqual(field_sort, &zero_level))
-                every_field_is_proof.* = false;
+            try field_sorts.append(self.alloc, field_sort);
             // A field may not live in a larger universe than the
             // type itself, unless the type is a proposition.
             if (!is_prop and
@@ -577,6 +594,7 @@ pub const Checker = struct {
         return .{
             .constructor = constructor,
             .field_binders = field_binders.items,
+            .field_sorts = field_sorts.items,
             .recursive_fields = recursive_fields.items,
             .result_index_arguments = result_index_arguments,
         };
