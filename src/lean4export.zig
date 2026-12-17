@@ -10,6 +10,10 @@ const Binder = Environment.Binder;
 const ExpressionNode = Environment.ExpressionNode;
 const ReducibilityHints = Environment.ReducibilityHints;
 const QuotientKind = Environment.QuotientKind;
+const InductiveType = Environment.InductiveType;
+const Constructor = Environment.Constructor;
+const Recursor = Environment.Recursor;
+const RecursorRule = Environment.RecursorRule;
 const Declaration = Environment.Declaration;
 const DeclarationKind = Environment.DeclarationKind;
 const zero_level = Environment.zero_level;
@@ -288,6 +292,28 @@ test "parse a theorem and a definition in declaration order" {
         ReducibilityHints{ .regular = 1 },
         environment.declarations[1].definition.reducibility_hints,
     );
+}
+
+test "parse an inductive declaration with its recursor" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // inductive Empty : Type, with Empty.rec.{u}
+    const environment = try parse(arena.allocator(), meta_line ++
+        \\{"in":1,"str":{"pre":0,"str":"Empty"}}
+        \\{"il":1,"succ":0}
+        \\{"ie":0,"sort":1}
+        \\{"in":2,"str":{"pre":1,"str":"rec"}}
+        \\{"in":3,"str":{"pre":0,"str":"u"}}
+        \\{"inductive":{"ctors":[],"recs":[{"all":[1],"isUnsafe":false,"k":false,"levelParams":[3],"name":2,"numIndices":0,"numMinors":0,"numMotives":1,"numParams":0,"rules":[],"type":0}],"types":[{"all":[1],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}
+        \\
+    );
+    const inductive = environment.declarations[0].inductive;
+    try std.testing.expectEqual(@as(usize, 1), inductive.types.len);
+    try std.testing.expectEqualStrings("Empty", inductive.types[0].name.string.string);
+    try std.testing.expectEqual(@as(usize, 0), inductive.constructors.len);
+    try std.testing.expectEqual(@as(usize, 1), inductive.recursors.len);
+    try std.testing.expectEqual(@as(u32, 1), inductive.recursors[0].number_of_motives);
+    try std.testing.expectEqual(inductive.types[0].name, environment.declarations[0].name());
 }
 
 const SafetySchema = enum { unsafe, safe, partial };
@@ -673,7 +699,7 @@ const Builder = struct {
                 .is_unsafe = v.isUnsafe,
             } });
         } else if (line.def) |v| {
-            try self.checkNameReferences(v.all);
+            _ = try self.nameReferences(v.all);
             const reducibility_hints = try parseReducibilityHints(v.hints);
             const head = try self.declarationHead(v.name, v.levelParams, v.type, v.value);
             try self.declarations.append(self.alloc, .{ .definition = .{
@@ -686,7 +712,7 @@ const Builder = struct {
                 .mutual_group_size = @intCast(v.all.len),
             } });
         } else if (line.thm) |v| {
-            try self.checkNameReferences(v.all);
+            _ = try self.nameReferences(v.all);
             const head = try self.declarationHead(v.name, v.levelParams, v.type, v.value);
             try self.declarations.append(self.alloc, .{ .theorem = .{
                 .name = head.name,
@@ -696,7 +722,7 @@ const Builder = struct {
                 .mutual_group_size = @intCast(v.all.len),
             } });
         } else if (line.@"opaque") |v| {
-            try self.checkNameReferences(v.all);
+            _ = try self.nameReferences(v.all);
             const head = try self.declarationHead(v.name, v.levelParams, v.type, v.value);
             try self.declarations.append(self.alloc, .{ .@"opaque" = .{
                 .name = head.name,
@@ -748,38 +774,70 @@ const Builder = struct {
     fn addInductive(self: *Builder, v: InductiveSchema) error{ Invalid, OutOfMemory }!void {
         if (v.types.len == 0) return error.Invalid;
 
-        var first_name: ?*const Name = null;
-        for (v.types) |inductive_type| {
+        const types = try self.alloc.alloc(InductiveType, v.types.len);
+        for (v.types, types) |inductive_type, *out| {
             const name = try self.nameReference(inductive_type.name);
             try self.declareName(name);
-            if (first_name == null) first_name = name;
-            _ = try self.levelParameters(inductive_type.levelParams);
-            _ = try self.expressionReference(inductive_type.type);
-            try self.checkNameReferences(inductive_type.all);
-            try self.checkNameReferences(inductive_type.ctors);
+            out.* = .{
+                .name = name,
+                .level_parameters = try self.levelParameters(inductive_type.levelParams),
+                .type = try self.expressionReference(inductive_type.type),
+                .number_of_parameters = inductive_type.numParams,
+                .number_of_indices = inductive_type.numIndices,
+                .all = try self.nameReferences(inductive_type.all),
+                .constructors = try self.nameReferences(inductive_type.ctors),
+                .number_of_nested = inductive_type.numNested,
+                .is_recursive = inductive_type.isRec,
+                .is_unsafe = inductive_type.isUnsafe,
+                .is_reflexive = inductive_type.isReflexive,
+            };
         }
-        for (v.ctors) |constructor| {
-            try self.declareName(try self.nameReference(constructor.name));
-            _ = try self.levelParameters(constructor.levelParams);
-            _ = try self.expressionReference(constructor.type);
-            _ = try self.nameReference(constructor.induct);
+        const constructors = try self.alloc.alloc(Constructor, v.ctors.len);
+        for (v.ctors, constructors) |constructor, *out| {
+            const name = try self.nameReference(constructor.name);
+            try self.declareName(name);
+            out.* = .{
+                .name = name,
+                .level_parameters = try self.levelParameters(constructor.levelParams),
+                .type = try self.expressionReference(constructor.type),
+                .inductive_name = try self.nameReference(constructor.induct),
+                .index = constructor.cidx,
+                .number_of_parameters = constructor.numParams,
+                .number_of_fields = constructor.numFields,
+                .is_unsafe = constructor.isUnsafe,
+            };
         }
-        for (v.recs) |recursor| {
-            try self.declareName(try self.nameReference(recursor.name));
-            _ = try self.levelParameters(recursor.levelParams);
-            _ = try self.expressionReference(recursor.type);
-            try self.checkNameReferences(recursor.all);
-            for (recursor.rules) |rule| {
-                _ = try self.nameReference(rule.ctor);
-                _ = try self.expressionReference(rule.rhs);
+        const recursors = try self.alloc.alloc(Recursor, v.recs.len);
+        for (v.recs, recursors) |recursor, *out| {
+            const name = try self.nameReference(recursor.name);
+            try self.declareName(name);
+            const rules = try self.alloc.alloc(RecursorRule, recursor.rules.len);
+            for (recursor.rules, rules) |rule, *rule_out| {
+                rule_out.* = .{
+                    .constructor_name = try self.nameReference(rule.ctor),
+                    .number_of_fields = rule.nfields,
+                    .right_hand_side = try self.expressionReference(rule.rhs),
+                };
             }
+            out.* = .{
+                .name = name,
+                .level_parameters = try self.levelParameters(recursor.levelParams),
+                .type = try self.expressionReference(recursor.type),
+                .all = try self.nameReferences(recursor.all),
+                .number_of_parameters = recursor.numParams,
+                .number_of_indices = recursor.numIndices,
+                .number_of_motives = recursor.numMotives,
+                .number_of_minors = recursor.numMinors,
+                .rules = rules,
+                .is_k = recursor.k,
+                .is_unsafe = recursor.isUnsafe,
+            };
         }
 
         try self.declarations.append(self.alloc, .{ .inductive = .{
-            .name = first_name.?,
-            .number_of_types = @intCast(v.types.len),
-            .number_of_constructors = @intCast(v.ctors.len),
-            .number_of_recursors = @intCast(v.recs.len),
+            .types = types,
+            .constructors = constructors,
+            .recursors = recursors,
         } });
     }
 
@@ -839,8 +897,13 @@ const Builder = struct {
         return self.expr_index.get(index) orelse error.Invalid;
     }
 
-    fn checkNameReferences(self: *Builder, indices: []const u32) error{Invalid}!void {
-        for (indices) |index| _ = try self.nameReference(index);
+    fn nameReferences(
+        self: *Builder,
+        indices: []const u32,
+    ) error{ Invalid, OutOfMemory }![]const *const Name {
+        const names = try self.alloc.alloc(*const Name, indices.len);
+        for (indices, names) |index, *name| name.* = try self.nameReference(index);
+        return names;
     }
 
     fn levelParameters(

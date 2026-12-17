@@ -138,6 +138,75 @@ pub const ReducibilityHints = union(enum) {
 /// wholesale for now.
 pub const QuotientKind = enum { type, constructor, lift, induction };
 
+/// One inductive type of an inductive declaration. A declaration
+/// may hold several types (a mutual group); `all` names them all
+/// and `constructors` names this type's constructors.
+pub const InductiveType = struct {
+    name: *const Name,
+    level_parameters: []const *const Name,
+    type: *const ExpressionNode,
+    number_of_parameters: u32,
+    number_of_indices: u32,
+    all: []const *const Name,
+    constructors: []const *const Name,
+    number_of_nested: u32,
+    is_recursive: bool,
+    is_unsafe: bool,
+    is_reflexive: bool,
+};
+
+/// One constructor of an inductive type. Its type is a pi type
+/// over the parameters and then the fields, ending in an
+/// application of the inductive type.
+pub const Constructor = struct {
+    name: *const Name,
+    level_parameters: []const *const Name,
+    type: *const ExpressionNode,
+    inductive_name: *const Name,
+    index: u32,
+    number_of_parameters: u32,
+    number_of_fields: u32,
+    is_unsafe: bool,
+};
+
+/// One computation rule of a recursor: applying the recursor to
+/// this constructor reduces to `right_hand_side` applied to the
+/// parameters, motive, minor premises and fields.
+pub const RecursorRule = struct {
+    constructor_name: *const Name,
+    number_of_fields: u32,
+    right_hand_side: *const ExpressionNode,
+};
+
+/// The recursor (eliminator) of an inductive declaration. Its
+/// type is a pi type over the parameters, the motive, one minor
+/// premise per constructor, the indices and the major premise.
+pub const Recursor = struct {
+    name: *const Name,
+    level_parameters: []const *const Name,
+    type: *const ExpressionNode,
+    all: []const *const Name,
+    number_of_parameters: u32,
+    number_of_indices: u32,
+    number_of_motives: u32,
+    number_of_minors: u32,
+    rules: []const RecursorRule,
+    /// K-like recursor: it also reduces when the major premise is
+    /// not a constructor application but its indices are
+    /// definitionally equal to the constructor's.
+    is_k: bool,
+    is_unsafe: bool,
+};
+
+/// An inductive declaration: the types, their constructors and
+/// their recursors, declared together because they refer to each
+/// other.
+pub const InductiveDeclaration = struct {
+    types: []const InductiveType,
+    constructors: []const Constructor,
+    recursors: []const Recursor,
+};
+
 /// Names are unique within an environment, including against
 /// renamed duplicates.
 pub const Declaration = union(enum) {
@@ -180,17 +249,14 @@ pub const Declaration = union(enum) {
         type: *const ExpressionNode,
         kind: QuotientKind,
     },
-    /// Only the first type's name and the group sizes are kept for now;
-    /// the checker declines inductive declarations wholesale.
-    inductive: struct {
-        name: *const Name,
-        number_of_types: u32,
-        number_of_constructors: u32,
-        number_of_recursors: u32,
-    },
+    inductive: InductiveDeclaration,
 
+    /// The declaration's name. An inductive declaration is named
+    /// by its first type; the remaining type, constructor and
+    /// recursor names are declared alongside it.
     pub fn name(self: Declaration) *const Name {
         return switch (self) {
+            .inductive => |inductive| inductive.types[0].name,
             inline else => |variant| variant.name,
         };
     }
