@@ -87,12 +87,12 @@ pub const zero_level: Level = .zero;
 pub const BinderInfo = enum { default, implicit, strict_implicit, instance_implicit };
 
 /// The binder shared by `lambda` and `forall`. `body` is in the
-/// scope of the bound variable; `name` carries no identity.
+/// scope of the bound variable; `argument_name` carries no identity.
 pub const Binder = struct {
-    name: *const Name,
-    type: *const ExpressionNode,
+    argument_name: *const Name,
+    argument_type: *const ExpressionNode,
     body: *const ExpressionNode,
-    binder_info: BinderInfo,
+    info: BinderInfo,
 };
 
 /// Nodes are shared, so expressions form a DAG rather than a tree.

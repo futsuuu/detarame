@@ -91,10 +91,10 @@ test substitute {
     const prop: ExpressionNode = .{ .sort = &zero_level };
     const bound_one: ExpressionNode = .{ .bound_variable = 1 };
     const lambda: ExpressionNode = .{ .lambda = .{
-        .name = &y_name,
-        .type = &prop,
+        .argument_name = &y_name,
+        .argument_type = &prop,
         .body = &bound_one,
-        .binder_info = .default,
+        .info = .default,
     } };
     const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
     const substituted = try terms.substitute(&lambda, 0, &bound_zero);
@@ -174,10 +174,10 @@ fn substituteManyInBinder(
     depth: u32,
 ) Error!Binder {
     return .{
-        .name = binder.name,
-        .type = try self.substituteManyUnder(binder.type, replacements, depth),
+        .argument_name = binder.argument_name,
+        .argument_type = try self.substituteManyUnder(binder.argument_type, replacements, depth),
         .body = try self.substituteManyUnder(binder.body, replacements, depth + 1),
-        .binder_info = binder.binder_info,
+        .info = binder.info,
     };
 }
 
@@ -221,10 +221,10 @@ test "substituteMany shifts replacements under binders" {
     const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
     const bound_one: ExpressionNode = .{ .bound_variable = 1 };
     const lambda: ExpressionNode = .{ .lambda = .{
-        .name = &y_name,
-        .type = &prop,
+        .argument_name = &y_name,
+        .argument_type = &prop,
         .body = &bound_one,
-        .binder_info = .default,
+        .info = .default,
     } };
     const substituted = try terms.substituteMany(&lambda, &.{&bound_zero});
     try std.testing.expectEqual(1, substituted.lambda.body.bound_variable);
@@ -253,10 +253,10 @@ fn substituteBinder(
     replacement: *const ExpressionNode,
 ) Error!Binder {
     return .{
-        .name = binder.name,
-        .type = try self.substitute(binder.type, index, replacement),
+        .argument_name = binder.argument_name,
+        .argument_type = try self.substitute(binder.argument_type, index, replacement),
         .body = try self.substitute(binder.body, index + 1, replacement),
-        .binder_info = binder.binder_info,
+        .info = binder.info,
     };
 }
 
@@ -315,10 +315,10 @@ test shift {
         .application = .{ .function = &bound_zero, .argument = &bound_one },
     };
     const lambda: ExpressionNode = .{ .lambda = .{
-        .name = &x_name,
-        .type = &prop,
+        .argument_name = &x_name,
+        .argument_type = &prop,
         .body = &applied,
-        .binder_info = .default,
+        .info = .default,
     } };
     const shifted = try terms.shift(&lambda, 1, 0);
     try std.testing.expectEqual(0, shifted.lambda.body.application.function.bound_variable);
@@ -332,10 +332,10 @@ fn shiftBinder(
     cutoff: u32,
 ) Error!Binder {
     return .{
-        .name = binder.name,
-        .type = try self.shift(binder.type, delta, cutoff),
+        .argument_name = binder.argument_name,
+        .argument_type = try self.shift(binder.argument_type, delta, cutoff),
         .body = try self.shift(binder.body, delta, cutoff + 1),
-        .binder_info = binder.binder_info,
+        .info = binder.info,
     };
 }
 
@@ -391,9 +391,9 @@ fn substituteLevelsInBinder(
     args: []const *const Level,
 ) Error!Binder {
     return .{
-        .name = binder.name,
-        .type = try self.substituteLevels(binder.type, parameters, args),
+        .argument_name = binder.argument_name,
+        .argument_type = try self.substituteLevels(binder.argument_type, parameters, args),
         .body = try self.substituteLevels(binder.body, parameters, args),
-        .binder_info = binder.binder_info,
+        .info = binder.info,
     };
 }

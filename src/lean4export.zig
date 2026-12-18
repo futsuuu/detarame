@@ -233,7 +233,7 @@ test "binder info converts from export spelling" {
         \\{"ie":2,"lam":{"binderInfo":"instImplicit","body":1,"name":1,"type":0}}
         \\
     );
-    try std.testing.expectEqual(.instance_implicit, environment.expressions[2].lambda.binder_info);
+    try std.testing.expectEqual(.instance_implicit, environment.expressions[2].lambda.info);
 }
 
 test "parse rejects a repeated level parameter" {
@@ -682,10 +682,10 @@ const Builder = struct {
 
     fn binder(self: *Builder, v: BinderSchema) error{Invalid}!Binder {
         return .{
-            .name = try self.nameReference(v.name),
-            .type = try self.expressionReference(v.type),
+            .argument_name = try self.nameReference(v.name),
+            .argument_type = try self.expressionReference(v.type),
             .body = try self.expressionReference(v.body),
-            .binder_info = v.binderInfo.toBinderInfo(),
+            .info = v.binderInfo.toBinderInfo(),
         };
     }
 

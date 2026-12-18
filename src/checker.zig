@@ -334,8 +334,8 @@ pub const Checker = struct {
         for (0..binder_count) |_| {
             const normal_form = try self.weakHeadNormalForm(current);
             if (normal_form.* != .forall) return error.Invalid;
-            try self.checkIsSort(normal_form.forall.type);
-            try self.context.append(self.alloc, normal_form.forall.type);
+            try self.checkIsSort(normal_form.forall.argument_type);
+            try self.context.append(self.alloc, normal_form.forall.argument_type);
             try type_binders.append(self.alloc, normal_form.forall);
             current = normal_form.forall.body;
         }
@@ -531,10 +531,10 @@ pub const Checker = struct {
             const normal_form = try self.weakHeadNormalForm(current);
             if (normal_form.* != .forall) return error.Invalid;
             if (!try self.definitionallyEqual(
-                normal_form.forall.type,
-                parameter_binder.type,
+                normal_form.forall.argument_type,
+                parameter_binder.argument_type,
             )) return error.Invalid;
-            try self.context.append(self.alloc, parameter_binder.type);
+            try self.context.append(self.alloc, parameter_binder.argument_type);
             current = normal_form.forall.body;
         }
 
@@ -545,7 +545,7 @@ pub const Checker = struct {
             const normal_form = try self.weakHeadNormalForm(current);
             if (normal_form.* != .forall) break;
             const field_binder = normal_form.forall;
-            const field_sort = try self.inferSort(field_binder.type);
+            const field_sort = try self.inferSort(field_binder.argument_type);
             try field_sorts.append(self.alloc, field_sort);
             // A field may not live in a larger universe than the
             // type itself, unless the type is a proposition.
@@ -555,9 +555,9 @@ pub const Checker = struct {
             try recursive_fields.append(self.alloc, try self.analyzeField(
                 inductive_type,
                 field_binders.items.len,
-                field_binder.type,
+                field_binder.argument_type,
             ));
-            try self.context.append(self.alloc, field_binder.type);
+            try self.context.append(self.alloc, field_binder.argument_type);
             try field_binders.append(self.alloc, field_binder);
             current = field_binder.body;
         }
@@ -621,7 +621,7 @@ pub const Checker = struct {
             }
             if (try self.occursConstant(
                 inductive_type.name,
-                normal_form.forall.type,
+                normal_form.forall.argument_type,
             )) return error.Invalid;
             try argument_binders.append(self.alloc, normal_form.forall);
             current = normal_form.forall.body;
@@ -691,7 +691,7 @@ pub const Checker = struct {
             .constant => |constant| constant.name == name,
             .application => |application| try self.occursConstant(name, application.function) or
                 try self.occursConstant(name, application.argument),
-            .lambda, .forall => |binder| try self.occursConstant(name, binder.type) or
+            .lambda, .forall => |binder| try self.occursConstant(name, binder.argument_type) or
                 try self.occursConstant(name, binder.body),
             .let => |let_expression| try self.occursConstant(name, let_expression.type) or
                 try self.occursConstant(name, let_expression.value) or
@@ -789,10 +789,10 @@ pub const Checker = struct {
         binder_type: *const ExpressionNode,
     ) Binder {
         return .{
-            .name = &anonymous_name,
-            .type = binder_type,
+            .argument_name = &anonymous_name,
+            .argument_type = binder_type,
             .body = binder_type,
-            .binder_info = .default,
+            .info = .default,
         };
     }
 
@@ -866,7 +866,7 @@ pub const Checker = struct {
                     );
             }
             var binder = index_binder;
-            binder.type = try self.terms.substituteMany(index_binder.type, replacements);
+            binder.argument_type = try self.terms.substituteMany(index_binder.argument_type, replacements);
             try binders.append(self.alloc, binder);
         }
         {
@@ -943,7 +943,7 @@ pub const Checker = struct {
                     );
             }
             var binder = field_binder;
-            binder.type = try self.terms.substituteMany(field_binder.type, replacements);
+            binder.argument_type = try self.terms.substituteMany(field_binder.argument_type, replacements);
             field_ordinals[field] = binder_count;
             try binders.append(self.alloc, binder);
         }
@@ -1056,7 +1056,7 @@ pub const Checker = struct {
                     );
             }
             var binder = argument_binder;
-            binder.type = try self.terms.substituteMany(argument_binder.type, replacements);
+            binder.argument_type = try self.terms.substituteMany(argument_binder.argument_type, replacements);
             try argument_binders.append(self.alloc, binder);
         }
 
@@ -1168,7 +1168,7 @@ pub const Checker = struct {
                     );
             }
             var binder = field_binder;
-            binder.type = try self.terms.substituteMany(field_binder.type, replacements);
+            binder.argument_type = try self.terms.substituteMany(field_binder.argument_type, replacements);
             try binders.append(self.alloc, binder);
         }
 
@@ -1230,7 +1230,7 @@ pub const Checker = struct {
                     );
             }
             var binder = argument_binder;
-            binder.type = try self.terms.substituteMany(argument_binder.type, replacements);
+            binder.argument_type = try self.terms.substituteMany(argument_binder.argument_type, replacements);
             try argument_binders.append(self.alloc, binder);
         }
 
@@ -1337,24 +1337,24 @@ pub const Checker = struct {
             .application => |application| blk: {
                 const function_type = try self.weakHeadNormalForm(try self.infer(application.function));
                 if (function_type.* != .forall) return error.Invalid;
-                try self.check(application.argument, function_type.forall.type);
+                try self.check(application.argument, function_type.forall.argument_type);
                 break :blk try self.terms.substitute(function_type.forall.body, 0, application.argument);
             },
             .lambda => |binder| blk: {
-                try self.checkIsSort(binder.type);
-                try self.context.append(self.alloc, binder.type);
+                try self.checkIsSort(binder.argument_type);
+                try self.context.append(self.alloc, binder.argument_type);
                 defer _ = self.context.pop();
                 const body_type = try self.infer(binder.body);
                 break :blk try self.terms.create(.{ .forall = .{
-                    .name = binder.name,
-                    .type = binder.type,
+                    .argument_name = binder.argument_name,
+                    .argument_type = binder.argument_type,
                     .body = body_type,
-                    .binder_info = binder.binder_info,
+                    .info = binder.info,
                 } });
             },
             .forall => |binder| blk: {
-                const domain_sort = try self.inferSort(binder.type);
-                try self.context.append(self.alloc, binder.type);
+                const domain_sort = try self.inferSort(binder.argument_type);
+                try self.context.append(self.alloc, binder.argument_type);
                 defer _ = self.context.pop();
                 const body_sort = try self.inferSort(binder.body);
                 break :blk try self.terms.create(.{ .sort = try self.levels.create(.{
@@ -1390,10 +1390,10 @@ pub const Checker = struct {
             .is_unsafe = false,
         });
         const pi: ExpressionNode = .{ .forall = .{
-            .name = &h_name,
-            .type = &p,
+            .argument_name = &h_name,
+            .argument_type = &p,
             .body = &p,
-            .binder_info = .default,
+            .info = .default,
         } };
         try std.testing.expect(try checker.definitionallyEqual(try checker.infer(&pi), &prop));
     }
@@ -1420,10 +1420,10 @@ pub const Checker = struct {
         const u: Level = .{ .parameter = &u_name };
         const sort_u: ExpressionNode = .{ .sort = &u };
         const id_type: ExpressionNode = .{ .forall = .{
-            .name = &x_name,
-            .type = &sort_u,
+            .argument_name = &x_name,
+            .argument_type = &sort_u,
             .body = &sort_u,
-            .binder_info = .default,
+            .info = .default,
         } };
         try checker.declarations.put(&id_name, .{
             .kind = .axiom,
@@ -1439,10 +1439,10 @@ pub const Checker = struct {
         } };
         const type_zero: ExpressionNode = .{ .sort = &one };
         const expected: ExpressionNode = .{ .forall = .{
-            .name = &x_name,
-            .type = &type_zero,
+            .argument_name = &x_name,
+            .argument_type = &type_zero,
             .body = &type_zero,
-            .binder_info = .default,
+            .info = .default,
         } };
         try std.testing.expect(try checker.definitionallyEqual(try checker.infer(&id_at_one), &expected));
     }
@@ -1458,10 +1458,10 @@ pub const Checker = struct {
         const u: Level = .{ .parameter = &u_name };
         const sort_u: ExpressionNode = .{ .sort = &u };
         const id_type: ExpressionNode = .{ .forall = .{
-            .name = &x_name,
-            .type = &sort_u,
+            .argument_name = &x_name,
+            .argument_type = &sort_u,
             .body = &sort_u,
-            .binder_info = .default,
+            .info = .default,
         } };
         try checker.declarations.put(&id_name, .{
             .kind = .axiom,
@@ -1518,7 +1518,7 @@ pub const Checker = struct {
         const applied = try self.terms.create(.{
             .application = .{ .function = shifted, .argument = bound_variable_zero },
         });
-        try self.context.append(self.alloc, lambda.type);
+        try self.context.append(self.alloc, lambda.argument_type);
         defer _ = self.context.pop();
         return self.definitionallyEqual(lambda.body, applied);
     }
@@ -1613,8 +1613,8 @@ pub const Checker = struct {
         x: Binder,
         y: Binder,
     ) Error!bool {
-        if (!try self.definitionallyEqual(x.type, y.type)) return false;
-        try self.context.append(self.alloc, x.type);
+        if (!try self.definitionallyEqual(x.argument_type, y.argument_type)) return false;
+        try self.context.append(self.alloc, x.argument_type);
         defer _ = self.context.pop();
         return self.definitionallyEqual(x.body, y.body);
     }
@@ -1633,10 +1633,10 @@ pub const Checker = struct {
             .application = .{ .function = &f, .argument = &bound_zero },
         };
         const eta_expanded: ExpressionNode = .{ .lambda = .{
-            .name = &x_name,
-            .type = &prop,
+            .argument_name = &x_name,
+            .argument_type = &prop,
             .body = &f_applied,
-            .binder_info = .default,
+            .info = .default,
         } };
         try std.testing.expect(try checker.definitionallyEqual(&f, &eta_expanded));
         try std.testing.expect(try checker.definitionallyEqual(&eta_expanded, &f));
@@ -1751,10 +1751,10 @@ pub const Checker = struct {
         const prop: ExpressionNode = .{ .sort = &zero_level };
         const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
         const identity: ExpressionNode = .{ .lambda = .{
-            .name = &x_name,
-            .type = &prop,
+            .argument_name = &x_name,
+            .argument_type = &prop,
             .body = &bound_zero,
-            .binder_info = .default,
+            .info = .default,
         } };
         const a: ExpressionNode = .{ .constant = .{ .name = &a_name, .levels = &.{} } };
         // (fun x => x) a reduces to a.
@@ -2005,7 +2005,7 @@ pub const Checker = struct {
                 try self.checkSupported(application.argument, visited);
             },
             .lambda, .forall => |binder| {
-                try self.checkSupported(binder.type, visited);
+                try self.checkSupported(binder.argument_type, visited);
                 try self.checkSupported(binder.body, visited);
             },
             .let => |let_expression| {
@@ -2033,10 +2033,10 @@ pub const Checker = struct {
             .structure = &bound_zero,
         } };
         const lambda: ExpressionNode = .{ .lambda = .{
-            .name = &x_name,
-            .type = &prop,
+            .argument_name = &x_name,
+            .argument_type = &prop,
             .body = &projection,
-            .binder_info = .default,
+            .info = .default,
         } };
         var visited: std.AutoHashMap(*const ExpressionNode, void) = .init(arena.allocator());
         try std.testing.expectError(error.Unsupported, checker.checkSupported(&lambda, &visited));
@@ -2065,7 +2065,7 @@ pub const Checker = struct {
                 try self.collectExpressionLevelParameters(application.argument, visited, out);
             },
             .lambda, .forall => |binder| {
-                try self.collectExpressionLevelParameters(binder.type, visited, out);
+                try self.collectExpressionLevelParameters(binder.argument_type, visited, out);
                 try self.collectExpressionLevelParameters(binder.body, visited, out);
             },
             .let => |let_expression| {
