@@ -3,11 +3,7 @@
 //! Budget; no environment is consulted.
 
 const std = @import("std");
-const Allocator = std.mem.Allocator;
 const Environment = @import("environment.zig");
-const Name = Environment.Name;
-const Level = Environment.Level;
-const anonymous_name = Environment.anonymous_name;
 const Budget = @import("budget.zig");
 
 pub const Error = error{
@@ -18,13 +14,16 @@ pub const Error = error{
     OutOfMemory,
 };
 
-alloc: Allocator,
+alloc: std.mem.Allocator,
 budget: *Budget,
 
 const Levels = @This();
 
-pub fn create(self: *Levels, level: Level) Allocator.Error!*const Level {
-    const node = try self.alloc.create(Level);
+pub fn create(
+    self: *Levels,
+    level: Environment.Level,
+) std.mem.Allocator.Error!*const Environment.Level {
+    const node = try self.alloc.create(Environment.Level);
     node.* = level;
     return node;
 }
@@ -35,17 +34,21 @@ pub fn create(self: *Levels, level: Level) Allocator.Error!*const Level {
 // set, every level flattens to a max of atoms `parameter + offset`
 // and constants, and such max-affine functions compare atom by
 // atom (atomsLessOrEqual).
-pub fn definitionallyEqual(self: *Levels, x: *const Level, y: *const Level) Error!bool {
+pub fn definitionallyEqual(
+    self: *Levels,
+    x: *const Environment.Level,
+    y: *const Environment.Level,
+) Error!bool {
     if (x == y) return true;
     try self.budget.burn();
-    var parameters: std.ArrayList(*const Name) = .empty;
+    var parameters: std.ArrayList(*const Environment.Name) = .empty;
     try self.collectParameters(x, &parameters);
     try self.collectParameters(y, &parameters);
     if (parameters.items.len > 12) return error.Unsupported;
 
     const subsets = @as(usize, 1) << @intCast(parameters.items.len);
     for (0..subsets) |mask| {
-        var zero_set: std.ArrayList(*const Name) = .empty;
+        var zero_set: std.ArrayList(*const Environment.Name) = .empty;
         for (parameters.items, 0..) |parameter, i| {
             if (mask & (@as(usize, 1) << @intCast(i)) != 0)
                 try zero_set.append(self.alloc, parameter);
@@ -62,17 +65,21 @@ pub fn definitionallyEqual(self: *Levels, x: *const Level, y: *const Level) Erro
 
 /// Whether `x <= y` for every assignment of the parameters, by
 /// the same case split as `definitionallyEqual`.
-pub fn lessOrEqual(self: *Levels, x: *const Level, y: *const Level) Error!bool {
+pub fn lessOrEqual(
+    self: *Levels,
+    x: *const Environment.Level,
+    y: *const Environment.Level,
+) Error!bool {
     if (x == y) return true;
     try self.budget.burn();
-    var parameters: std.ArrayList(*const Name) = .empty;
+    var parameters: std.ArrayList(*const Environment.Name) = .empty;
     try self.collectParameters(x, &parameters);
     try self.collectParameters(y, &parameters);
     if (parameters.items.len > 12) return error.Unsupported;
 
     const subsets = @as(usize, 1) << @intCast(parameters.items.len);
     for (0..subsets) |mask| {
-        var zero_set: std.ArrayList(*const Name) = .empty;
+        var zero_set: std.ArrayList(*const Environment.Name) = .empty;
         for (parameters.items, 0..) |parameter, i| {
             if (mask & (@as(usize, 1) << @intCast(i)) != 0)
                 try zero_set.append(self.alloc, parameter);
@@ -91,11 +98,11 @@ test lessOrEqual {
     defer arena.deinit();
     var budget: Budget = .{};
     var levels: Levels = .{ .alloc = arena.allocator(), .budget = &budget };
-    const u_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "u" } };
-    const u: Level = .{ .parameter = &u_name };
-    const zero: Level = .zero;
-    const one: Level = .{ .successor = &zero };
-    const successor_u: Level = .{ .successor = &u };
+    const u_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "u" } };
+    const u: Environment.Level = .{ .parameter = &u_name };
+    const zero: Environment.Level = .zero;
+    const one: Environment.Level = .{ .successor = &zero };
+    const successor_u: Environment.Level = .{ .successor = &u };
     // u <= u + 1 and 0 <= u, but 1 <= u fails at u = 0.
     try std.testing.expect(try levels.lessOrEqual(&u, &successor_u));
     try std.testing.expect(try levels.lessOrEqual(&zero, &u));
@@ -107,11 +114,11 @@ test "lessOrEqual: imax u 1 is max u 1, so it is not below u" {
     defer arena.deinit();
     var budget: Budget = .{};
     var levels: Levels = .{ .alloc = arena.allocator(), .budget = &budget };
-    const u_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "u" } };
-    const u: Level = .{ .parameter = &u_name };
-    const zero: Level = .zero;
-    const one: Level = .{ .successor = &zero };
-    const imax_u_one: Level = .{ .imax = .{ .lhs = &u, .rhs = &one } };
+    const u_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "u" } };
+    const u: Environment.Level = .{ .parameter = &u_name };
+    const zero: Environment.Level = .zero;
+    const one: Environment.Level = .{ .successor = &zero };
+    const imax_u_one: Environment.Level = .{ .imax = .{ .lhs = &u, .rhs = &one } };
     try std.testing.expect(try levels.lessOrEqual(&one, &imax_u_one));
     try std.testing.expect(!try levels.lessOrEqual(&imax_u_one, &u));
 }
@@ -121,16 +128,16 @@ test definitionallyEqual {
     defer arena.deinit();
     var budget: Budget = .{};
     var levels: Levels = .{ .alloc = arena.allocator(), .budget = &budget };
-    const u_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "u" } };
-    const u: Level = .{ .parameter = &u_name };
-    const zero: Level = .zero;
-    const one: Level = .{ .successor = &zero };
+    const u_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "u" } };
+    const u: Environment.Level = .{ .parameter = &u_name };
+    const zero: Environment.Level = .zero;
+    const one: Environment.Level = .{ .successor = &zero };
     // imax u 0 = 0 and imax u 1 = max u 1: imax collapses when
     // its second argument is zero.
-    const imax_u_zero: Level = .{ .imax = .{ .lhs = &u, .rhs = &zero } };
+    const imax_u_zero: Environment.Level = .{ .imax = .{ .lhs = &u, .rhs = &zero } };
     try std.testing.expect(try levels.definitionallyEqual(&imax_u_zero, &zero));
-    const imax_u_one: Level = .{ .imax = .{ .lhs = &u, .rhs = &one } };
-    const max_u_one: Level = .{ .max = .{ .lhs = &u, .rhs = &one } };
+    const imax_u_one: Environment.Level = .{ .imax = .{ .lhs = &u, .rhs = &one } };
+    const max_u_one: Environment.Level = .{ .max = .{ .lhs = &u, .rhs = &one } };
     try std.testing.expect(try levels.definitionallyEqual(&imax_u_one, &max_u_one));
 }
 
@@ -139,12 +146,12 @@ test "max commutes" {
     defer arena.deinit();
     var budget: Budget = .{};
     var levels: Levels = .{ .alloc = arena.allocator(), .budget = &budget };
-    const u_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "u" } };
-    const u: Level = .{ .parameter = &u_name };
-    const v_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "v" } };
-    const v: Level = .{ .parameter = &v_name };
-    const max_u_v: Level = .{ .max = .{ .lhs = &u, .rhs = &v } };
-    const max_v_u: Level = .{ .max = .{ .lhs = &v, .rhs = &u } };
+    const u_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "u" } };
+    const u: Environment.Level = .{ .parameter = &u_name };
+    const v_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "v" } };
+    const v: Environment.Level = .{ .parameter = &v_name };
+    const max_u_v: Environment.Level = .{ .max = .{ .lhs = &u, .rhs = &v } };
+    const max_v_u: Environment.Level = .{ .max = .{ .lhs = &v, .rhs = &u } };
     try std.testing.expect(try levels.definitionallyEqual(&max_u_v, &max_v_u));
 }
 
@@ -153,12 +160,12 @@ test "max u 1 is not u + 1" {
     defer arena.deinit();
     var budget: Budget = .{};
     var levels: Levels = .{ .alloc = arena.allocator(), .budget = &budget };
-    const u_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "u" } };
-    const u: Level = .{ .parameter = &u_name };
-    const zero: Level = .zero;
-    const one: Level = .{ .successor = &zero };
-    const max_u_one: Level = .{ .max = .{ .lhs = &u, .rhs = &one } };
-    const successor_u: Level = .{ .successor = &u };
+    const u_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "u" } };
+    const u: Environment.Level = .{ .parameter = &u_name };
+    const zero: Environment.Level = .zero;
+    const one: Environment.Level = .{ .successor = &zero };
+    const max_u_one: Environment.Level = .{ .max = .{ .lhs = &u, .rhs = &one } };
+    const successor_u: Environment.Level = .{ .successor = &u };
     try std.testing.expect(!try levels.definitionallyEqual(&max_u_one, &successor_u));
 }
 
@@ -167,10 +174,10 @@ test "max absorbs a successor: max u (u + 1) = u + 1" {
     defer arena.deinit();
     var budget: Budget = .{};
     var levels: Levels = .{ .alloc = arena.allocator(), .budget = &budget };
-    const u_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "u" } };
-    const u: Level = .{ .parameter = &u_name };
-    const successor_u: Level = .{ .successor = &u };
-    const max_u_successor_u: Level = .{ .max = .{ .lhs = &u, .rhs = &successor_u } };
+    const u_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "u" } };
+    const u: Environment.Level = .{ .parameter = &u_name };
+    const successor_u: Environment.Level = .{ .successor = &u };
+    const max_u_successor_u: Environment.Level = .{ .max = .{ .lhs = &u, .rhs = &successor_u } };
     try std.testing.expect(try levels.definitionallyEqual(&max_u_successor_u, &successor_u));
 }
 
@@ -179,9 +186,9 @@ test "a parameter is not its successor: u is not u + 1" {
     defer arena.deinit();
     var budget: Budget = .{};
     var levels: Levels = .{ .alloc = arena.allocator(), .budget = &budget };
-    const u_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "u" } };
-    const u: Level = .{ .parameter = &u_name };
-    const successor_u: Level = .{ .successor = &u };
+    const u_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "u" } };
+    const u: Environment.Level = .{ .parameter = &u_name };
+    const successor_u: Environment.Level = .{ .successor = &u };
     try std.testing.expect(!try levels.definitionallyEqual(&u, &successor_u));
 }
 
@@ -190,11 +197,11 @@ test "max u 1 is not 1" {
     defer arena.deinit();
     var budget: Budget = .{};
     var levels: Levels = .{ .alloc = arena.allocator(), .budget = &budget };
-    const u_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "u" } };
-    const u: Level = .{ .parameter = &u_name };
-    const zero: Level = .zero;
-    const one: Level = .{ .successor = &zero };
-    const max_u_one: Level = .{ .max = .{ .lhs = &u, .rhs = &one } };
+    const u_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "u" } };
+    const u: Environment.Level = .{ .parameter = &u_name };
+    const zero: Environment.Level = .zero;
+    const one: Environment.Level = .{ .successor = &zero };
+    const max_u_one: Environment.Level = .{ .max = .{ .lhs = &u, .rhs = &one } };
     try std.testing.expect(!try levels.definitionallyEqual(&max_u_one, &one));
 }
 
@@ -203,10 +210,10 @@ test "imax 0 u = u" {
     defer arena.deinit();
     var budget: Budget = .{};
     var levels: Levels = .{ .alloc = arena.allocator(), .budget = &budget };
-    const u_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "u" } };
-    const u: Level = .{ .parameter = &u_name };
-    const zero: Level = .zero;
-    const imax_zero_u: Level = .{ .imax = .{ .lhs = &zero, .rhs = &u } };
+    const u_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "u" } };
+    const u: Environment.Level = .{ .parameter = &u_name };
+    const zero: Environment.Level = .zero;
+    const imax_zero_u: Environment.Level = .{ .imax = .{ .lhs = &zero, .rhs = &u } };
     try std.testing.expect(try levels.definitionallyEqual(&imax_zero_u, &u));
 }
 
@@ -215,20 +222,20 @@ test "imax 1 u is not max 1 u" {
     defer arena.deinit();
     var budget: Budget = .{};
     var levels: Levels = .{ .alloc = arena.allocator(), .budget = &budget };
-    const u_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "u" } };
-    const u: Level = .{ .parameter = &u_name };
-    const zero: Level = .zero;
-    const one: Level = .{ .successor = &zero };
+    const u_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "u" } };
+    const u: Environment.Level = .{ .parameter = &u_name };
+    const zero: Environment.Level = .zero;
+    const one: Environment.Level = .{ .successor = &zero };
     // At u = 0 the imax collapses to 0 while the max stays 1.
-    const imax_one_u: Level = .{ .imax = .{ .lhs = &one, .rhs = &u } };
-    const max_one_u: Level = .{ .max = .{ .lhs = &one, .rhs = &u } };
+    const imax_one_u: Environment.Level = .{ .imax = .{ .lhs = &one, .rhs = &u } };
+    const max_one_u: Environment.Level = .{ .max = .{ .lhs = &one, .rhs = &u } };
     try std.testing.expect(!try levels.definitionallyEqual(&imax_one_u, &max_one_u));
 }
 
 pub fn collectParameters(
     self: *Levels,
-    level: *const Level,
-    out: *std.ArrayList(*const Name),
+    level: *const Environment.Level,
+    out: *std.ArrayList(*const Environment.Name),
 ) error{ OutOfBudget, OutOfMemory }!void {
     try self.budget.enter();
     defer self.budget.leave();
@@ -248,12 +255,12 @@ pub fn collectParameters(
     }
 }
 
-const Atom = struct { parameter: ?*const Name, offset: u32 };
+const Atom = struct { parameter: ?*const Environment.Name, offset: u32 };
 
 fn flatten(
     self: *Levels,
-    level: *const Level,
-    zero_set: []const *const Name,
+    level: *const Environment.Level,
+    zero_set: []const *const Environment.Name,
     offset: u32,
     out: *std.ArrayList(Atom),
 ) error{ OutOfBudget, OutOfMemory }!void {
@@ -284,7 +291,7 @@ fn flatten(
 fn atomsLessOrEqual(
     left: []const Atom,
     right: []const Atom,
-    zero_set: []const *const Name,
+    zero_set: []const *const Environment.Name,
 ) bool {
     // Minimum possible value of right (max of its atoms' minima).
     var right_minimum: u32 = 0;
@@ -315,8 +322,8 @@ fn atomsLessOrEqual(
 
 fn isZero(
     self: *Levels,
-    level: *const Level,
-    zero_set: []const *const Name,
+    level: *const Environment.Level,
+    zero_set: []const *const Environment.Name,
 ) error{OutOfBudget}!bool {
     try self.budget.enter();
     defer self.budget.leave();
@@ -330,7 +337,7 @@ fn isZero(
     };
 }
 
-pub fn containsName(names: []const *const Name, name: *const Name) bool {
+pub fn containsName(names: []const *const Environment.Name, name: *const Environment.Name) bool {
     for (names) |n| {
         if (n == name) return true;
     }
@@ -339,10 +346,10 @@ pub fn containsName(names: []const *const Name, name: *const Name) bool {
 
 pub fn substitute(
     self: *Levels,
-    level: *const Level,
-    parameters: []const *const Name,
-    args: []const *const Level,
-) error{ OutOfBudget, OutOfMemory }!*const Level {
+    level: *const Environment.Level,
+    parameters: []const *const Environment.Name,
+    args: []const *const Environment.Level,
+) error{ OutOfBudget, OutOfMemory }!*const Environment.Level {
     try self.budget.enter();
     defer self.budget.leave();
     return switch (level.*) {
@@ -372,15 +379,15 @@ test substitute {
     defer arena.deinit();
     var budget: Budget = .{};
     var levels: Levels = .{ .alloc = arena.allocator(), .budget = &budget };
-    const u_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "u" } };
-    const u: Level = .{ .parameter = &u_name };
-    const v_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "v" } };
-    const v: Level = .{ .parameter = &v_name };
-    const zero: Level = .zero;
-    const one: Level = .{ .successor = &zero };
+    const u_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "u" } };
+    const u: Environment.Level = .{ .parameter = &u_name };
+    const v_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "v" } };
+    const v: Environment.Level = .{ .parameter = &v_name };
+    const zero: Environment.Level = .zero;
+    const one: Environment.Level = .{ .successor = &zero };
     // max u v at u := 1 is max 1 v; the unlisted parameter v stays.
-    const max_u_v: Level = .{ .max = .{ .lhs = &u, .rhs = &v } };
+    const max_u_v: Environment.Level = .{ .max = .{ .lhs = &u, .rhs = &v } };
     const substituted = try levels.substitute(&max_u_v, &.{&u_name}, &.{&one});
-    const expected: Level = .{ .max = .{ .lhs = &one, .rhs = &v } };
+    const expected: Environment.Level = .{ .max = .{ .lhs = &one, .rhs = &v } };
     try std.testing.expect(try levels.definitionallyEqual(substituted, &expected));
 }

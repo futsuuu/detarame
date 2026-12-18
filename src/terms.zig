@@ -4,14 +4,7 @@
 //! equality live in the checker, which owns the declarations.
 
 const std = @import("std");
-const Allocator = std.mem.Allocator;
 const Environment = @import("environment.zig");
-const Name = Environment.Name;
-const Level = Environment.Level;
-const ExpressionNode = Environment.ExpressionNode;
-const anonymous_name = Environment.anonymous_name;
-const zero_level = Environment.zero_level;
-const Binder = Environment.Binder;
 const Budget = @import("budget.zig");
 const Levels = @import("levels.zig");
 
@@ -23,14 +16,17 @@ pub const Error = error{
     OutOfMemory,
 };
 
-alloc: Allocator,
+alloc: std.mem.Allocator,
 budget: *Budget,
 levels: Levels,
 
 const Terms = @This();
 
-pub fn create(self: *Terms, expression: ExpressionNode) Allocator.Error!*const ExpressionNode {
-    const node = try self.alloc.create(ExpressionNode);
+pub fn create(
+    self: *Terms,
+    expression: Environment.ExpressionNode,
+) std.mem.Allocator.Error!*const Environment.ExpressionNode {
+    const node = try self.alloc.create(Environment.ExpressionNode);
     node.* = expression;
     return node;
 }
@@ -40,10 +36,10 @@ pub fn create(self: *Terms, expression: ExpressionNode) Allocator.Error!*const E
 // the binder.
 pub fn substitute(
     self: *Terms,
-    expression: *const ExpressionNode,
+    expression: *const Environment.ExpressionNode,
     index: u32,
-    replacement: *const ExpressionNode,
-) Error!*const ExpressionNode {
+    replacement: *const Environment.ExpressionNode,
+) Error!*const Environment.ExpressionNode {
     try self.budget.enter();
     defer self.budget.leave();
     return switch (expression.*) {
@@ -87,15 +83,15 @@ test substitute {
     // Substituting #0 (a free variable) for x in (fun y => x) must
     // shift it past y: the result is (fun y => #1), not (fun y => #0)
     // which would mean (fun y => y).
-    const y_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "y" } };
-    const prop: ExpressionNode = .{ .sort = &zero_level };
-    const bound_one: ExpressionNode = .{ .bound_variable = 1 };
-    const lambda: ExpressionNode = .{ .lambda = .{
+    const y_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "y" } };
+    const prop: Environment.ExpressionNode = .{ .sort = &Environment.zero_level };
+    const bound_one: Environment.ExpressionNode = .{ .bound_variable = 1 };
+    const lambda: Environment.ExpressionNode = .{ .lambda = .{
         .argument_name = &y_name,
         .argument_type = &prop,
         .body = &bound_one,
     } };
-    const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
+    const bound_zero: Environment.ExpressionNode = .{ .bound_variable = 0 };
     const substituted = try terms.substitute(&lambda, 0, &bound_zero);
     try std.testing.expectEqual(1, substituted.lambda.body.bound_variable);
 }
@@ -109,8 +105,8 @@ test "substitute moves variables above the index down by one" {
         .budget = &budget,
         .levels = .{ .alloc = arena.allocator(), .budget = &budget },
     };
-    const bound_two: ExpressionNode = .{ .bound_variable = 2 };
-    const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
+    const bound_two: Environment.ExpressionNode = .{ .bound_variable = 2 };
+    const bound_zero: Environment.ExpressionNode = .{ .bound_variable = 0 };
     const substituted = try terms.substitute(&bound_two, 0, &bound_zero);
     try std.testing.expectEqual(1, substituted.bound_variable);
 }
@@ -123,18 +119,18 @@ test "substitute moves variables above the index down by one" {
 /// the replacements declines instead of guessing its target.
 pub fn substituteMany(
     self: *Terms,
-    expression: *const ExpressionNode,
-    replacements: []const *const ExpressionNode,
-) Error!*const ExpressionNode {
+    expression: *const Environment.ExpressionNode,
+    replacements: []const *const Environment.ExpressionNode,
+) Error!*const Environment.ExpressionNode {
     return self.substituteManyUnder(expression, replacements, 0);
 }
 
 fn substituteManyUnder(
     self: *Terms,
-    expression: *const ExpressionNode,
-    replacements: []const *const ExpressionNode,
+    expression: *const Environment.ExpressionNode,
+    replacements: []const *const Environment.ExpressionNode,
     depth: u32,
-) Error!*const ExpressionNode {
+) Error!*const Environment.ExpressionNode {
     try self.budget.enter();
     defer self.budget.leave();
     return switch (expression.*) {
@@ -168,10 +164,10 @@ fn substituteManyUnder(
 
 fn substituteManyInBinder(
     self: *Terms,
-    binder: Binder,
-    replacements: []const *const ExpressionNode,
+    binder: Environment.Binder,
+    replacements: []const *const Environment.ExpressionNode,
     depth: u32,
-) Error!Binder {
+) Error!Environment.Binder {
     return .{
         .argument_name = binder.argument_name,
         .argument_type = try self.substituteManyUnder(binder.argument_type, replacements, depth),
@@ -192,10 +188,10 @@ test substituteMany {
     // In a context of two binders, #1 applied to #0. Moving it
     // under three binders where those variables are #2 and #0
     // gives #2 applied to #0.
-    const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
-    const bound_one: ExpressionNode = .{ .bound_variable = 1 };
-    const bound_two: ExpressionNode = .{ .bound_variable = 2 };
-    const applied: ExpressionNode = .{
+    const bound_zero: Environment.ExpressionNode = .{ .bound_variable = 0 };
+    const bound_one: Environment.ExpressionNode = .{ .bound_variable = 1 };
+    const bound_two: Environment.ExpressionNode = .{ .bound_variable = 2 };
+    const applied: Environment.ExpressionNode = .{
         .application = .{ .function = &bound_one, .argument = &bound_zero },
     };
     const moved = try terms.substituteMany(&applied, &.{ &bound_zero, &bound_two });
@@ -215,11 +211,11 @@ test "substituteMany shifts replacements under binders" {
     // (fun y => #1) with #0 replaced by the free variable #0 of
     // the target context: the replacement must shift past y,
     // giving (fun y => #1), not (fun y => #0).
-    const y_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "y" } };
-    const prop: ExpressionNode = .{ .sort = &zero_level };
-    const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
-    const bound_one: ExpressionNode = .{ .bound_variable = 1 };
-    const lambda: ExpressionNode = .{ .lambda = .{
+    const y_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "y" } };
+    const prop: Environment.ExpressionNode = .{ .sort = &Environment.zero_level };
+    const bound_zero: Environment.ExpressionNode = .{ .bound_variable = 0 };
+    const bound_one: Environment.ExpressionNode = .{ .bound_variable = 1 };
+    const lambda: Environment.ExpressionNode = .{ .lambda = .{
         .argument_name = &y_name,
         .argument_type = &prop,
         .body = &bound_one,
@@ -237,7 +233,7 @@ test "substituteMany declines a variable it does not cover" {
         .budget = &budget,
         .levels = .{ .alloc = arena.allocator(), .budget = &budget },
     };
-    const bound_one: ExpressionNode = .{ .bound_variable = 1 };
+    const bound_one: Environment.ExpressionNode = .{ .bound_variable = 1 };
     try std.testing.expectError(
         error.Unsupported,
         terms.substituteMany(&bound_one, &.{}),
@@ -246,10 +242,10 @@ test "substituteMany declines a variable it does not cover" {
 
 fn substituteBinder(
     self: *Terms,
-    binder: Binder,
+    binder: Environment.Binder,
     index: u32,
-    replacement: *const ExpressionNode,
-) Error!Binder {
+    replacement: *const Environment.ExpressionNode,
+) Error!Environment.Binder {
     return .{
         .argument_name = binder.argument_name,
         .argument_type = try self.substitute(binder.argument_type, index, replacement),
@@ -260,10 +256,10 @@ fn substituteBinder(
 
 pub fn shift(
     self: *Terms,
-    expression: *const ExpressionNode,
+    expression: *const Environment.ExpressionNode,
     delta: u32,
     cutoff: u32,
-) Error!*const ExpressionNode {
+) Error!*const Environment.ExpressionNode {
     if (delta == 0) return expression;
     try self.budget.enter();
     defer self.budget.leave();
@@ -305,14 +301,14 @@ test shift {
     };
     // Under one binder, #0 is the binder's variable and #1 is
     // free: shifting (fun x => #0 #1) by 1 gives (fun x => #0 #2).
-    const x_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "x" } };
-    const prop: ExpressionNode = .{ .sort = &zero_level };
-    const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
-    const bound_one: ExpressionNode = .{ .bound_variable = 1 };
-    const applied: ExpressionNode = .{
+    const x_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "x" } };
+    const prop: Environment.ExpressionNode = .{ .sort = &Environment.zero_level };
+    const bound_zero: Environment.ExpressionNode = .{ .bound_variable = 0 };
+    const bound_one: Environment.ExpressionNode = .{ .bound_variable = 1 };
+    const applied: Environment.ExpressionNode = .{
         .application = .{ .function = &bound_zero, .argument = &bound_one },
     };
-    const lambda: ExpressionNode = .{ .lambda = .{
+    const lambda: Environment.ExpressionNode = .{ .lambda = .{
         .argument_name = &x_name,
         .argument_type = &prop,
         .body = &applied,
@@ -324,10 +320,10 @@ test shift {
 
 fn shiftBinder(
     self: *Terms,
-    binder: Binder,
+    binder: Environment.Binder,
     delta: u32,
     cutoff: u32,
-) Error!Binder {
+) Error!Environment.Binder {
     return .{
         .argument_name = binder.argument_name,
         .argument_type = try self.shift(binder.argument_type, delta, cutoff),
@@ -338,10 +334,10 @@ fn shiftBinder(
 
 pub fn substituteLevels(
     self: *Terms,
-    expression: *const ExpressionNode,
-    parameters: []const *const Name,
-    args: []const *const Level,
-) Error!*const ExpressionNode {
+    expression: *const Environment.ExpressionNode,
+    parameters: []const *const Environment.Name,
+    args: []const *const Environment.Level,
+) Error!*const Environment.ExpressionNode {
     if (parameters.len == 0) return expression;
     try self.budget.enter();
     defer self.budget.leave();
@@ -351,7 +347,7 @@ pub fn substituteLevels(
             .sort = try self.levels.substitute(level, parameters, args),
         }),
         .constant => |constant| blk: {
-            const levels = try self.alloc.alloc(*const Level, constant.levels.len);
+            const levels = try self.alloc.alloc(*const Environment.Level, constant.levels.len);
             for (constant.levels, levels) |level, *out| {
                 out.* = try self.levels.substitute(level, parameters, args);
             }
@@ -383,10 +379,10 @@ pub fn substituteLevels(
 
 fn substituteLevelsInBinder(
     self: *Terms,
-    binder: Binder,
-    parameters: []const *const Name,
-    args: []const *const Level,
-) Error!Binder {
+    binder: Environment.Binder,
+    parameters: []const *const Environment.Name,
+    args: []const *const Environment.Level,
+) Error!Environment.Binder {
     return .{
         .argument_name = binder.argument_name,
         .argument_type = try self.substituteLevels(binder.argument_type, parameters, args),

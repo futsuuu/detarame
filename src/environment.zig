@@ -6,8 +6,6 @@
 
 const std = @import("std");
 
-const Self = @This();
-
 /// Every defined name in definition order; `names[0]` is anonymous.
 names: []const *const Name,
 /// Every defined level in definition order; `levels[0]` is zero.
@@ -18,7 +16,9 @@ declarations: []const Declaration,
 format_version: []const u8,
 lean_version: []const u8,
 
-pub fn declarationCount(self: *const Self, kind: DeclarationKind) usize {
+const Environment = @This();
+
+pub fn declarationCount(self: *const Environment, kind: DeclarationKind) usize {
     var count: usize = 0;
     for (self.declarations) |declaration| {
         if (std.meta.activeTag(declaration) == kind) count += 1;

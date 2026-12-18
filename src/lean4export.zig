@@ -1,21 +1,7 @@
 //! lean4export NDJSON parsing.
 
 const std = @import("std");
-const Allocator = std.mem.Allocator;
 const Environment = @import("environment.zig");
-const Name = Environment.Name;
-const Level = Environment.Level;
-const BinderInfo = Environment.BinderInfo;
-const Binder = Environment.Binder;
-const ExpressionNode = Environment.ExpressionNode;
-const ReducibilityHints = Environment.ReducibilityHints;
-const QuotientKind = Environment.QuotientKind;
-const InductiveType = Environment.InductiveType;
-const Constructor = Environment.Constructor;
-const Recursor = Environment.Recursor;
-const RecursorRule = Environment.RecursorRule;
-const Declaration = Environment.Declaration;
-const zero_level = Environment.zero_level;
 
 /// Errors while parsing an export. This is the parse contract:
 /// main maps Invalid to reject and the rest to decline. Builder
@@ -34,7 +20,7 @@ pub const Error = error{
 // per line, then converted into the node graph.
 /// Parse lean4export NDJSON (format 3.1.0) into names, levels,
 /// expressions and declarations.
-pub fn parse(alloc: Allocator, src: []const u8) Error!Environment {
+pub fn parse(alloc: std.mem.Allocator, src: []const u8) Error!Environment {
     var builder = Builder.init(alloc, src);
     try builder.seedPredefined();
 
@@ -285,7 +271,7 @@ test "parse a theorem and a definition in declaration order" {
     try std.testing.expectEqual(1, environment.declarationCount(.definition));
     try std.testing.expectEqualStrings("trivial", environment.declarations[0].name().string.string);
     try std.testing.expectEqual(
-        ReducibilityHints{ .regular = 1 },
+        Environment.ReducibilityHints{ .regular = 1 },
         environment.declarations[1].definition.reducibility_hints,
     );
 }
@@ -322,7 +308,7 @@ const BinderInfoSchema = enum {
     strictImplicit,
     instImplicit,
 
-    fn toBinderInfo(self: BinderInfoSchema) BinderInfo {
+    fn toBinderInfo(self: BinderInfoSchema) Environment.BinderInfo {
         return switch (self) {
             .default => .default,
             .implicit => .implicit,
@@ -340,7 +326,7 @@ const QuotientKindSchema = enum {
     lift,
     ind,
 
-    fn toQuotientKind(self: QuotientKindSchema) QuotientKind {
+    fn toQuotientKind(self: QuotientKindSchema) Environment.QuotientKind {
         return switch (self) {
             .type => .type,
             .ctor => .constructor,
@@ -520,7 +506,7 @@ const LineSchema = struct {
 // Hash/equality for name interning. Prefixes are already interned when
 // a name is built, so comparing them by pointer is structural equality.
 const NameContext = struct {
-    pub fn hash(_: NameContext, name: Name) u64 {
+    pub fn hash(_: NameContext, name: Environment.Name) u64 {
         var hasher = std.hash.Wyhash.init(0);
         switch (name) {
             .anonymous => hasher.update("anonymous"),
@@ -538,7 +524,7 @@ const NameContext = struct {
         return hasher.final();
     }
 
-    pub fn eql(_: NameContext, a: Name, b: Name) bool {
+    pub fn eql(_: NameContext, a: Environment.Name, b: Environment.Name) bool {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
         return switch (a) {
             .anonymous => true,
@@ -549,24 +535,24 @@ const NameContext = struct {
 };
 
 const Builder = struct {
-    alloc: Allocator,
+    alloc: std.mem.Allocator,
     src: []const u8,
 
     // The export's indices are translated through maps, so a sparse or
     // huge index cannot force a huge allocation. Indices must be
     // defined before use and may not be redefined.
-    name_index: std.AutoHashMap(u32, *const Name),
-    level_index: std.AutoHashMap(u32, *const Level),
-    expr_index: std.AutoHashMap(u32, *const ExpressionNode),
-    interned_names: std.HashMap(Name, *const Name, NameContext, 80),
+    name_index: std.AutoHashMap(u32, *const Environment.Name),
+    level_index: std.AutoHashMap(u32, *const Environment.Level),
+    expr_index: std.AutoHashMap(u32, *const Environment.ExpressionNode),
+    interned_names: std.HashMap(Environment.Name, *const Environment.Name, NameContext, 80),
 
-    names: std.ArrayList(*const Name) = .empty,
-    levels: std.ArrayList(*const Level) = .empty,
-    expressions: std.ArrayList(*const ExpressionNode) = .empty,
-    declarations: std.ArrayList(Declaration) = .empty,
-    declared_names: std.AutoHashMap(*const Name, void),
+    names: std.ArrayList(*const Environment.Name) = .empty,
+    levels: std.ArrayList(*const Environment.Level) = .empty,
+    expressions: std.ArrayList(*const Environment.ExpressionNode) = .empty,
+    declarations: std.ArrayList(Environment.Declaration) = .empty,
+    declared_names: std.AutoHashMap(*const Environment.Name, void),
 
-    fn init(alloc: Allocator, src: []const u8) Builder {
+    fn init(alloc: std.mem.Allocator, src: []const u8) Builder {
         return .{
             .alloc = alloc,
             .src = src,
@@ -632,7 +618,7 @@ const Builder = struct {
         else if (line.sort) |v|
             try self.createExpression(.{ .sort = try self.levelReference(v) })
         else if (line.@"const") |v| blk: {
-            const levels = try self.alloc.alloc(*const Level, v.us.len);
+            const levels = try self.alloc.alloc(*const Environment.Level, v.us.len);
             for (v.us, levels) |u, *level| level.* = try self.levelReference(u);
             break :blk try self.createExpression(.{ .constant = .{
                 .name = try self.nameReference(v.name),
@@ -680,7 +666,7 @@ const Builder = struct {
         try self.expr_index.put(index, expression);
     }
 
-    fn binder(self: *Builder, v: BinderSchema) error{Invalid}!Binder {
+    fn binder(self: *Builder, v: BinderSchema) error{Invalid}!Environment.Binder {
         return .{
             .argument_name = try self.nameReference(v.name),
             .argument_type = try self.expressionReference(v.type),
@@ -748,10 +734,10 @@ const Builder = struct {
     // The parts every simple declaration shares, validated in one
     // place: fresh name, no repeated level parameters, existing indices.
     const DeclarationHead = struct {
-        name: *const Name,
-        level_parameters: []const *const Name,
-        type: *const ExpressionNode,
-        value: ?*const ExpressionNode,
+        name: *const Environment.Name,
+        level_parameters: []const *const Environment.Name,
+        type: *const Environment.ExpressionNode,
+        value: ?*const Environment.ExpressionNode,
     };
 
     fn declarationHead(
@@ -774,7 +760,7 @@ const Builder = struct {
     fn addInductive(self: *Builder, v: InductiveSchema) error{ Invalid, OutOfMemory }!void {
         if (v.types.len == 0) return error.Invalid;
 
-        const types = try self.alloc.alloc(InductiveType, v.types.len);
+        const types = try self.alloc.alloc(Environment.InductiveType, v.types.len);
         for (v.types, types) |inductive_type, *out| {
             const name = try self.nameReference(inductive_type.name);
             try self.declareName(name);
@@ -792,7 +778,7 @@ const Builder = struct {
                 .is_reflexive = inductive_type.isReflexive,
             };
         }
-        const constructors = try self.alloc.alloc(Constructor, v.ctors.len);
+        const constructors = try self.alloc.alloc(Environment.Constructor, v.ctors.len);
         for (v.ctors, constructors) |constructor, *out| {
             const name = try self.nameReference(constructor.name);
             try self.declareName(name);
@@ -807,11 +793,11 @@ const Builder = struct {
                 .is_unsafe = constructor.isUnsafe,
             };
         }
-        const recursors = try self.alloc.alloc(Recursor, v.recs.len);
+        const recursors = try self.alloc.alloc(Environment.Recursor, v.recs.len);
         for (v.recs, recursors) |recursor, *out| {
             const name = try self.nameReference(recursor.name);
             try self.declareName(name);
-            const rules = try self.alloc.alloc(RecursorRule, recursor.rules.len);
+            const rules = try self.alloc.alloc(Environment.RecursorRule, recursor.rules.len);
             for (recursor.rules, rules) |rule, *rule_out| {
                 rule_out.* = .{
                     .constructor_name = try self.nameReference(rule.ctor),
@@ -846,17 +832,17 @@ const Builder = struct {
         try self.name_index.put(0, anonymous);
         try self.names.append(self.alloc, anonymous);
 
-        try self.level_index.put(0, &zero_level);
-        try self.levels.append(self.alloc, &zero_level);
+        try self.level_index.put(0, &Environment.zero_level);
+        try self.levels.append(self.alloc, &Environment.zero_level);
     }
 
     // Names are interned structurally, so name identity is pointer
     // equality. That is what makes renamed-duplicate declaration
     // collisions detectable in declareName.
-    fn internName(self: *Builder, name: Name) error{OutOfMemory}!*const Name {
+    fn internName(self: *Builder, name: Environment.Name) error{OutOfMemory}!*const Environment.Name {
         const gop = try self.interned_names.getOrPut(name);
         if (!gop.found_existing) {
-            const node = try self.alloc.create(Name);
+            const node = try self.alloc.create(Environment.Name);
             node.* = name;
             gop.key_ptr.* = name;
             gop.value_ptr.* = node;
@@ -864,44 +850,50 @@ const Builder = struct {
         return gop.value_ptr.*;
     }
 
-    fn createLevel(self: *Builder, level: Level) Allocator.Error!*const Level {
-        const node = try self.alloc.create(Level);
+    fn createLevel(
+        self: *Builder,
+        level: Environment.Level,
+    ) std.mem.Allocator.Error!*const Environment.Level {
+        const node = try self.alloc.create(Environment.Level);
         node.* = level;
         return node;
     }
 
-    fn createExpression(self: *Builder, expression: ExpressionNode) Allocator.Error!*const ExpressionNode {
-        const node = try self.alloc.create(ExpressionNode);
+    fn createExpression(
+        self: *Builder,
+        expression: Environment.ExpressionNode,
+    ) std.mem.Allocator.Error!*const Environment.ExpressionNode {
+        const node = try self.alloc.create(Environment.ExpressionNode);
         node.* = expression;
         return node;
     }
 
     // Strings parsed without escapes borrow from `src`; escaped ones
     // live in the per-line scratch arena and must be copied out.
-    fn keepString(self: *Builder, s: []const u8) Allocator.Error![]const u8 {
+    fn keepString(self: *Builder, s: []const u8) std.mem.Allocator.Error![]const u8 {
         const base = @intFromPtr(self.src.ptr);
         const p = @intFromPtr(s.ptr);
         if (p >= base and p + s.len <= base + self.src.len) return s;
         return self.alloc.dupe(u8, s);
     }
 
-    fn nameReference(self: *Builder, index: u32) error{Invalid}!*const Name {
+    fn nameReference(self: *Builder, index: u32) error{Invalid}!*const Environment.Name {
         return self.name_index.get(index) orelse error.Invalid;
     }
 
-    fn levelReference(self: *Builder, index: u32) error{Invalid}!*const Level {
+    fn levelReference(self: *Builder, index: u32) error{Invalid}!*const Environment.Level {
         return self.level_index.get(index) orelse error.Invalid;
     }
 
-    fn expressionReference(self: *Builder, index: u32) error{Invalid}!*const ExpressionNode {
+    fn expressionReference(self: *Builder, index: u32) error{Invalid}!*const Environment.ExpressionNode {
         return self.expr_index.get(index) orelse error.Invalid;
     }
 
     fn nameReferences(
         self: *Builder,
         indices: []const u32,
-    ) error{ Invalid, OutOfMemory }![]const *const Name {
-        const names = try self.alloc.alloc(*const Name, indices.len);
+    ) error{ Invalid, OutOfMemory }![]const *const Environment.Name {
+        const names = try self.alloc.alloc(*const Environment.Name, indices.len);
         for (indices, names) |index, *name| name.* = try self.nameReference(index);
         return names;
     }
@@ -909,8 +901,8 @@ const Builder = struct {
     fn levelParameters(
         self: *Builder,
         indices: []const u32,
-    ) error{ Invalid, OutOfMemory }![]const *const Name {
-        const parameters = try self.alloc.alloc(*const Name, indices.len);
+    ) error{ Invalid, OutOfMemory }![]const *const Environment.Name {
+        const parameters = try self.alloc.alloc(*const Environment.Name, indices.len);
         for (indices, parameters) |index, *parameter| parameter.* = try self.nameReference(index);
         for (parameters, 0..) |parameter, i| {
             for (parameters[i + 1 ..]) |other_parameter| {
@@ -920,14 +912,14 @@ const Builder = struct {
         return parameters;
     }
 
-    fn declareName(self: *Builder, name: *const Name) error{ Invalid, OutOfMemory }!void {
+    fn declareName(self: *Builder, name: *const Environment.Name) error{ Invalid, OutOfMemory }!void {
         if (name.* == .anonymous) return error.Invalid;
         const gop = try self.declared_names.getOrPut(name);
         if (gop.found_existing) return error.Invalid;
     }
 };
 
-fn parseReducibilityHints(v: std.json.Value) error{ Invalid, Unsupported }!ReducibilityHints {
+fn parseReducibilityHints(v: std.json.Value) error{ Invalid, Unsupported }!Environment.ReducibilityHints {
     switch (v) {
         .string => |s| {
             if (std.mem.eql(u8, s, "opaque")) return .@"opaque";
@@ -958,7 +950,7 @@ test parseReducibilityHints {
         .{},
     );
     try std.testing.expectEqual(
-        ReducibilityHints{ .regular = 3 },
+        Environment.ReducibilityHints{ .regular = 3 },
         try parseReducibilityHints(value),
     );
 }

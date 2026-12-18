@@ -17,22 +17,8 @@
 //! declarations may not reference them.
 
 const std = @import("std");
-const Allocator = std.mem.Allocator;
 const lean4export = @import("lean4export.zig");
 const Environment = @import("environment.zig");
-const Name = Environment.Name;
-const Level = Environment.Level;
-const ExpressionNode = Environment.ExpressionNode;
-const anonymous_name = Environment.anonymous_name;
-const zero_level = Environment.zero_level;
-const Binder = Environment.Binder;
-const DeclarationKind = Environment.DeclarationKind;
-const Declaration = Environment.Declaration;
-const InductiveDeclaration = Environment.InductiveDeclaration;
-const InductiveType = Environment.InductiveType;
-const Constructor = Environment.Constructor;
-const Recursor = Environment.Recursor;
-const RecursorRule = Environment.RecursorRule;
 const Budget = @import("budget.zig");
 const Levels = @import("levels.zig");
 const Terms = @import("terms.zig");
@@ -51,19 +37,19 @@ pub const Error = error{
 };
 
 const ConstructorInfo = struct {
-    inductive_name: *const Name,
+    inductive_name: *const Environment.Name,
     index: u32,
     number_of_parameters: u32,
     number_of_fields: u32,
 };
 
 const RecursorInfo = struct {
-    inductive_name: *const Name,
-    level_parameters: []const *const Name,
+    inductive_name: *const Environment.Name,
+    level_parameters: []const *const Environment.Name,
     number_of_parameters: u32,
     number_of_minors: u32,
     number_of_indices: u32,
-    rules: []const RecursorRule,
+    rules: []const Environment.RecursorRule,
     is_k: bool,
     /// One constructor with no fields and no indices: the
     /// recursor reduces on any major premise, and any two
@@ -71,18 +57,18 @@ const RecursorInfo = struct {
     is_unit_like: bool,
     /// For a K-like recursor, the constructor's result index
     /// arguments, in the context of the parameters alone.
-    constructor_result_indices: []const *const ExpressionNode,
+    constructor_result_indices: []const *const Environment.ExpressionNode,
 };
 
 const DeclarationInfo = struct {
-    kind: DeclarationKind,
-    level_parameters: []const *const Name = &.{},
-    type: *const ExpressionNode,
-    value: ?*const ExpressionNode = null,
+    kind: Environment.DeclarationKind,
+    level_parameters: []const *const Environment.Name = &.{},
+    type: *const Environment.ExpressionNode,
+    value: ?*const Environment.ExpressionNode = null,
     is_unsafe: bool = false,
 };
 
-fn namesEqual(left: []const *const Name, right: []const *const Name) bool {
+fn namesEqual(left: []const *const Environment.Name, right: []const *const Environment.Name) bool {
     if (left.len != right.len) return false;
     for (left, right) |a, b| {
         if (a != b) return false;
@@ -91,18 +77,18 @@ fn namesEqual(left: []const *const Name, right: []const *const Name) bool {
 }
 
 pub const Checker = struct {
-    alloc: Allocator,
+    alloc: std.mem.Allocator,
 
     // Checked declarations by name; interned names make the pointer
     // the identity.
-    declarations: std.AutoHashMap(*const Name, DeclarationInfo),
-    constructors: std.AutoHashMap(*const Name, ConstructorInfo),
-    recursors: std.AutoHashMap(*const Name, RecursorInfo),
+    declarations: std.AutoHashMap(*const Environment.Name, DeclarationInfo),
+    constructors: std.AutoHashMap(*const Environment.Name, ConstructorInfo),
+    recursors: std.AutoHashMap(*const Environment.Name, RecursorInfo),
     /// Unit-like inductive types by name, with their parameter
     /// count, for definitional equality.
-    unit_like_types: std.AutoHashMap(*const Name, u32),
+    unit_like_types: std.AutoHashMap(*const Environment.Name, u32),
 
-    context: std.ArrayList(*const ExpressionNode) = .empty, // binder types, innermost last
+    context: std.ArrayList(*const Environment.ExpressionNode) = .empty, // binder types, innermost last
     current_unsafe: bool = false,
 
     // Shared by the level, term and checker operations. Allocated so
@@ -112,7 +98,7 @@ pub const Checker = struct {
     levels: Levels,
     terms: Terms,
 
-    pub fn init(alloc: Allocator) Allocator.Error!Checker {
+    pub fn init(alloc: std.mem.Allocator) std.mem.Allocator.Error!Checker {
         const budget = try alloc.create(Budget);
         budget.* = .{};
         return .{
@@ -137,7 +123,7 @@ pub const Checker = struct {
         }
     }
 
-    fn checkDeclaration(self: *Checker, declaration: Declaration) Error!void {
+    fn checkDeclaration(self: *Checker, declaration: Environment.Declaration) Error!void {
         if (declaration == .inductive)
             return self.checkInductiveDeclaration(declaration.inductive);
         const info: DeclarationInfo = switch (declaration) {
@@ -180,7 +166,7 @@ pub const Checker = struct {
             .inductive => unreachable,
         };
 
-        var visited: std.AutoHashMap(*const ExpressionNode, void) = .init(self.alloc);
+        var visited: std.AutoHashMap(*const Environment.ExpressionNode, void) = .init(self.alloc);
         try self.checkSupported(info.type, &visited);
 
         self.current_unsafe = info.is_unsafe;
@@ -188,10 +174,10 @@ pub const Checker = struct {
 
         const type_sort = try self.inferSort(info.type);
         if (info.kind == .theorem and
-            !try self.levels.definitionallyEqual(type_sort, &zero_level))
+            !try self.levels.definitionallyEqual(type_sort, &Environment.zero_level))
             return error.Invalid;
 
-        var value: ?*const ExpressionNode = null;
+        var value: ?*const Environment.ExpressionNode = null;
         if (info.value) |value_expression| {
             if (info.is_unsafe) {
                 // Recorded but not checked, and safe declarations may
@@ -223,34 +209,34 @@ pub const Checker = struct {
     // field). The index arguments are in the context of the
     // parameters, the previous fields and the argument binders.
     const RecursiveField = struct {
-        argument_binders: []const Binder,
-        index_arguments: []const *const ExpressionNode,
+        argument_binders: []const Environment.Binder,
+        index_arguments: []const *const Environment.ExpressionNode,
     };
 
     const ConstructorAnalysis = struct {
-        constructor: Constructor,
-        field_binders: []const Binder,
-        field_sorts: []const *const Level,
+        constructor: Environment.Constructor,
+        field_binders: []const Environment.Binder,
+        field_sorts: []const *const Environment.Level,
         recursive_fields: []const ?RecursiveField,
         /// The constructor result's index arguments, in the
         /// context of the parameters and the fields.
-        result_index_arguments: []const *const ExpressionNode,
+        result_index_arguments: []const *const Environment.ExpressionNode,
     };
 
     const InductiveAnalysis = struct {
-        inductive_type: InductiveType,
-        recursor: Recursor,
-        parameter_binders: []const Binder,
-        index_binders: []const Binder,
+        inductive_type: Environment.InductiveType,
+        recursor: Environment.Recursor,
+        parameter_binders: []const Environment.Binder,
+        index_binders: []const Environment.Binder,
         constructors: []const ConstructorAnalysis,
         /// The sort the motive returns: a fresh level parameter
         /// for a large eliminator, Prop otherwise.
-        motive_level: *const Level,
+        motive_level: *const Environment.Level,
     };
 
     fn checkInductiveDeclaration(
         self: *Checker,
-        inductive: InductiveDeclaration,
+        inductive: Environment.InductiveDeclaration,
     ) Error!void {
         // Mutual groups, nested inductives and unsafe inductives
         // are declined, as is a declaration without exactly one
@@ -301,7 +287,7 @@ pub const Checker = struct {
                 inductive.constructors[0].number_of_fields != 0))
             return error.Unsupported;
 
-        var visited: std.AutoHashMap(*const ExpressionNode, void) = .init(self.alloc);
+        var visited: std.AutoHashMap(*const Environment.ExpressionNode, void) = .init(self.alloc);
         try self.checkSupported(inductive_type.type, &visited);
         for (inductive.constructors) |constructor| {
             try self.checkSupported(constructor.type, &visited);
@@ -325,7 +311,7 @@ pub const Checker = struct {
         // ending in a sort.
         const saved_context = self.context.items.len;
         defer self.context.shrinkRetainingCapacity(saved_context);
-        var type_binders: std.ArrayList(Binder) = .empty;
+        var type_binders: std.ArrayList(Environment.Binder) = .empty;
         var current = inductive_type.type;
         const binder_count = @as(usize, inductive_type.number_of_parameters) +
             inductive_type.number_of_indices;
@@ -355,7 +341,7 @@ pub const Checker = struct {
             .type = inductive_type.type,
         });
 
-        const is_prop = try self.levels.definitionallyEqual(result_level, &zero_level);
+        const is_prop = try self.levels.definitionallyEqual(result_level, &Environment.zero_level);
         const constructors = try self.alloc.alloc(
             ConstructorAnalysis,
             inductive.constructors.len,
@@ -402,13 +388,13 @@ pub const Checker = struct {
         // proposition for this purpose: elimination into data is
         // only unrestricted when the level is always at least 1,
         // or the type is a subsingleton proposition.
-        const one_level: Level = .{ .successor = &zero_level };
+        const one_level: Environment.Level = .{ .successor = &Environment.zero_level };
         var is_subsingleton = inductive.constructors.len == 0;
         if (inductive.constructors.len == 1) {
             is_subsingleton = true;
             const only = constructors[0];
             for (only.field_sorts, 0..) |field_sort, field| {
-                if (try self.levels.definitionallyEqual(field_sort, &zero_level))
+                if (try self.levels.definitionallyEqual(field_sort, &Environment.zero_level))
                     continue;
                 // A field that is itself an index argument is
                 // already determined by the type, so eliminating
@@ -427,7 +413,7 @@ pub const Checker = struct {
             &one_level,
             result_level,
         ) or is_subsingleton;
-        const motive_level: *const Level = if (is_large_eliminator) blk: {
+        const motive_level: *const Environment.Level = if (is_large_eliminator) blk: {
             if (recursor.level_parameters.len != inductive_type.level_parameters.len + 1 or
                 !namesEqual(
                     recursor.level_parameters[1..],
@@ -444,7 +430,7 @@ pub const Checker = struct {
         } else blk: {
             if (!namesEqual(recursor.level_parameters, inductive_type.level_parameters))
                 return error.Unsupported;
-            break :blk &zero_level;
+            break :blk &Environment.zero_level;
         };
 
         const analysis: InductiveAnalysis = .{
@@ -505,11 +491,11 @@ pub const Checker = struct {
 
     fn analyzeConstructor(
         self: *Checker,
-        inductive_type: InductiveType,
-        parameter_binders: []const Binder,
-        result_level: *const Level,
+        inductive_type: Environment.InductiveType,
+        parameter_binders: []const Environment.Binder,
+        result_level: *const Environment.Level,
         is_prop: bool,
-        constructor: Constructor,
+        constructor: Environment.Constructor,
     ) Error!ConstructorAnalysis {
         // The whole type first: this checks every binder type and
         // the result application's arguments.
@@ -530,8 +516,8 @@ pub const Checker = struct {
             current = normal_form.forall.body;
         }
 
-        var field_binders: std.ArrayList(Binder) = .empty;
-        var field_sorts: std.ArrayList(*const Level) = .empty;
+        var field_binders: std.ArrayList(Environment.Binder) = .empty;
+        var field_sorts: std.ArrayList(*const Environment.Level) = .empty;
         var recursive_fields: std.ArrayList(?RecursiveField) = .empty;
         while (true) {
             const normal_form = try self.weakHeadNormalForm(current);
@@ -599,11 +585,11 @@ pub const Checker = struct {
     // is a nested inductive and declines.
     fn analyzeField(
         self: *Checker,
-        inductive_type: InductiveType,
+        inductive_type: Environment.InductiveType,
         previous_field_count: usize,
-        field_type: *const ExpressionNode,
+        field_type: *const Environment.ExpressionNode,
     ) Error!?RecursiveField {
-        var argument_binders: std.ArrayList(Binder) = .empty;
+        var argument_binders: std.ArrayList(Environment.Binder) = .empty;
         var current = field_type;
         while (true) {
             const normal_form = try self.weakHeadNormalForm(current);
@@ -659,12 +645,12 @@ pub const Checker = struct {
 
     fn checkLevelArguments(
         self: *Checker,
-        levels: []const *const Level,
-        level_parameters: []const *const Name,
+        levels: []const *const Environment.Level,
+        level_parameters: []const *const Environment.Name,
     ) Error!void {
         if (levels.len != level_parameters.len) return error.Invalid;
         for (levels, level_parameters) |level, parameter| {
-            const expected: Level = .{ .parameter = parameter };
+            const expected: Environment.Level = .{ .parameter = parameter };
             if (!try self.levels.definitionallyEqual(level, &expected))
                 return error.Invalid;
         }
@@ -672,8 +658,8 @@ pub const Checker = struct {
 
     fn occursConstant(
         self: *Checker,
-        name: *const Name,
-        expression: *const ExpressionNode,
+        name: *const Environment.Name,
+        expression: *const Environment.ExpressionNode,
     ) Error!bool {
         try self.budget.enter();
         defer self.budget.leave();
@@ -693,34 +679,37 @@ pub const Checker = struct {
     }
 
     const ApplicationSpine = struct {
-        head: *const ExpressionNode,
-        arguments: []const *const ExpressionNode,
+        head: *const Environment.ExpressionNode,
+        arguments: []const *const Environment.ExpressionNode,
     };
 
     fn collectApplication(
         self: *Checker,
-        expression: *const ExpressionNode,
-    ) Allocator.Error!ApplicationSpine {
-        var arguments: std.ArrayList(*const ExpressionNode) = .empty;
+        expression: *const Environment.ExpressionNode,
+    ) std.mem.Allocator.Error!ApplicationSpine {
+        var arguments: std.ArrayList(*const Environment.ExpressionNode) = .empty;
         var head = expression;
         while (head.* == .application) {
             try arguments.append(self.alloc, head.application.argument);
             head = head.application.function;
         }
-        std.mem.reverse(*const ExpressionNode, arguments.items);
+        std.mem.reverse(*const Environment.ExpressionNode, arguments.items);
         return .{ .head = head, .arguments = arguments.items };
     }
 
-    fn boundVariable(self: *Checker, index: usize) Allocator.Error!*const ExpressionNode {
+    fn boundVariable(
+        self: *Checker,
+        index: usize,
+    ) std.mem.Allocator.Error!*const Environment.ExpressionNode {
         return self.terms.create(.{ .bound_variable = @intCast(index) });
     }
 
     fn constantExpression(
         self: *Checker,
-        name: *const Name,
-        level_parameters: []const *const Name,
-    ) Allocator.Error!*const ExpressionNode {
-        const levels = try self.alloc.alloc(*const Level, level_parameters.len);
+        name: *const Environment.Name,
+        level_parameters: []const *const Environment.Name,
+    ) std.mem.Allocator.Error!*const Environment.ExpressionNode {
+        const levels = try self.alloc.alloc(*const Environment.Level, level_parameters.len);
         for (level_parameters, levels) |parameter, *level| {
             level.* = try self.levels.create(.{ .parameter = parameter });
         }
@@ -732,9 +721,9 @@ pub const Checker = struct {
 
     fn applyArguments(
         self: *Checker,
-        function: *const ExpressionNode,
-        arguments: []const *const ExpressionNode,
-    ) Allocator.Error!*const ExpressionNode {
+        function: *const Environment.ExpressionNode,
+        arguments: []const *const Environment.ExpressionNode,
+    ) std.mem.Allocator.Error!*const Environment.ExpressionNode {
         var applied = function;
         for (arguments) |argument| {
             applied = try self.terms.create(.{ .application = .{
@@ -747,9 +736,9 @@ pub const Checker = struct {
 
     fn piChain(
         self: *Checker,
-        binders: []const Binder,
-        body: *const ExpressionNode,
-    ) Allocator.Error!*const ExpressionNode {
+        binders: []const Environment.Binder,
+        body: *const Environment.ExpressionNode,
+    ) std.mem.Allocator.Error!*const Environment.ExpressionNode {
         var result = body;
         var index = binders.len;
         while (index > 0) {
@@ -763,9 +752,9 @@ pub const Checker = struct {
 
     fn lambdaChain(
         self: *Checker,
-        binders: []const Binder,
-        body: *const ExpressionNode,
-    ) Allocator.Error!*const ExpressionNode {
+        binders: []const Environment.Binder,
+        body: *const Environment.ExpressionNode,
+    ) std.mem.Allocator.Error!*const Environment.ExpressionNode {
         var result = body;
         var index = binders.len;
         while (index > 0) {
@@ -778,8 +767,8 @@ pub const Checker = struct {
     }
 
     fn anonymousBinder(
-        binder_type: *const ExpressionNode,
-    ) Binder {
+        binder_type: *const Environment.ExpressionNode,
+    ) Environment.Binder {
         return .{
             .argument_type = binder_type,
             .body = binder_type,
@@ -792,18 +781,18 @@ pub const Checker = struct {
     fn generateRecursorType(
         self: *Checker,
         analysis: *const InductiveAnalysis,
-    ) Error!*const ExpressionNode {
+    ) Error!*const Environment.ExpressionNode {
         const inductive_type = analysis.inductive_type;
         const parameter_count = inductive_type.number_of_parameters;
         const index_count = inductive_type.number_of_indices;
         const minor_count = analysis.constructors.len;
 
         // The motive takes the indices and an element of the type.
-        var motive_binders: std.ArrayList(Binder) = .empty;
+        var motive_binders: std.ArrayList(Environment.Binder) = .empty;
         try motive_binders.appendSlice(self.alloc, analysis.index_binders);
         {
             const arguments = try self.alloc.alloc(
-                *const ExpressionNode,
+                *const Environment.ExpressionNode,
                 parameter_count + index_count,
             );
             for (0..parameter_count) |parameter| {
@@ -830,7 +819,7 @@ pub const Checker = struct {
             try self.terms.create(.{ .sort = analysis.motive_level }),
         );
 
-        var binders: std.ArrayList(Binder) = .empty;
+        var binders: std.ArrayList(Environment.Binder) = .empty;
         try binders.appendSlice(self.alloc, analysis.parameter_binders);
         try binders.append(self.alloc, anonymousBinder(motive_type));
         for (0..minor_count) |minor| {
@@ -842,7 +831,7 @@ pub const Checker = struct {
         // context past the motive and minor premises.
         for (analysis.index_binders, 0..) |index_binder, index| {
             const replacements = try self.alloc.alloc(
-                *const ExpressionNode,
+                *const Environment.ExpressionNode,
                 index + parameter_count,
             );
             for (0..index) |previous| {
@@ -861,7 +850,7 @@ pub const Checker = struct {
         }
         {
             const arguments = try self.alloc.alloc(
-                *const ExpressionNode,
+                *const Environment.ExpressionNode,
                 parameter_count + index_count,
             );
             for (0..parameter_count) |parameter| {
@@ -885,7 +874,7 @@ pub const Checker = struct {
         }
 
         const result_arguments = try self.alloc.alloc(
-            *const ExpressionNode,
+            *const Environment.ExpressionNode,
             index_count + 1,
         );
         for (0..index_count) |index| {
@@ -907,18 +896,18 @@ pub const Checker = struct {
         self: *Checker,
         analysis: *const InductiveAnalysis,
         minor: usize,
-    ) Error!*const ExpressionNode {
+    ) Error!*const Environment.ExpressionNode {
         const inductive_type = analysis.inductive_type;
         const parameter_count = inductive_type.number_of_parameters;
         const constructor_analysis = analysis.constructors[minor];
         const field_count = constructor_analysis.field_binders.len;
 
-        var binders: std.ArrayList(Binder) = .empty;
+        var binders: std.ArrayList(Environment.Binder) = .empty;
         const field_ordinals = try self.alloc.alloc(usize, field_count);
         for (constructor_analysis.field_binders, 0..) |field_binder, field| {
             const binder_count = binders.items.len;
             const replacements = try self.alloc.alloc(
-                *const ExpressionNode,
+                *const Environment.ExpressionNode,
                 field + parameter_count,
             );
             for (0..field) |previous| {
@@ -955,7 +944,7 @@ pub const Checker = struct {
 
         const binder_count = binders.items.len;
         const replacements = try self.alloc.alloc(
-            *const ExpressionNode,
+            *const Environment.ExpressionNode,
             field_count + parameter_count,
         );
         for (0..field_count) |field| {
@@ -970,14 +959,14 @@ pub const Checker = struct {
                 );
         }
         const index_arguments = try self.alloc.alloc(
-            *const ExpressionNode,
+            *const Environment.ExpressionNode,
             constructor_analysis.result_index_arguments.len,
         );
         for (constructor_analysis.result_index_arguments, index_arguments) |argument, *out| {
             out.* = try self.terms.substituteMany(argument, replacements);
         }
         const constructor_arguments = try self.alloc.alloc(
-            *const ExpressionNode,
+            *const Environment.ExpressionNode,
             parameter_count + field_count,
         );
         for (0..parameter_count) |parameter| {
@@ -996,7 +985,7 @@ pub const Checker = struct {
             ),
             constructor_arguments,
         );
-        var motive_arguments: std.ArrayList(*const ExpressionNode) = .empty;
+        var motive_arguments: std.ArrayList(*const Environment.ExpressionNode) = .empty;
         try motive_arguments.appendSlice(self.alloc, index_arguments);
         try motive_arguments.append(self.alloc, constructor_value);
         const result = try self.applyArguments(
@@ -1018,14 +1007,14 @@ pub const Checker = struct {
         field_ordinals: []const usize,
         binder_count: usize,
         recursive: RecursiveField,
-    ) Error!*const ExpressionNode {
+    ) Error!*const Environment.ExpressionNode {
         const parameter_count = analysis.inductive_type.number_of_parameters;
         const argument_count = recursive.argument_binders.len;
 
-        var argument_binders: std.ArrayList(Binder) = .empty;
+        var argument_binders: std.ArrayList(Environment.Binder) = .empty;
         for (recursive.argument_binders, 0..) |argument_binder, argument| {
             const replacements = try self.alloc.alloc(
-                *const ExpressionNode,
+                *const Environment.ExpressionNode,
                 argument + field + parameter_count,
             );
             for (0..argument) |previous| {
@@ -1051,7 +1040,7 @@ pub const Checker = struct {
         }
 
         const replacements = try self.alloc.alloc(
-            *const ExpressionNode,
+            *const Environment.ExpressionNode,
             argument_count + field + parameter_count,
         );
         for (0..argument_count) |argument| {
@@ -1072,14 +1061,14 @@ pub const Checker = struct {
                 );
         }
         const index_arguments = try self.alloc.alloc(
-            *const ExpressionNode,
+            *const Environment.ExpressionNode,
             recursive.index_arguments.len,
         );
         for (recursive.index_arguments, index_arguments) |argument, *out| {
             out.* = try self.terms.substituteMany(argument, replacements);
         }
         const field_arguments = try self.alloc.alloc(
-            *const ExpressionNode,
+            *const Environment.ExpressionNode,
             argument_count,
         );
         for (0..argument_count) |argument| {
@@ -1092,7 +1081,7 @@ pub const Checker = struct {
             ),
             field_arguments,
         );
-        var motive_arguments: std.ArrayList(*const ExpressionNode) = .empty;
+        var motive_arguments: std.ArrayList(*const Environment.ExpressionNode) = .empty;
         try motive_arguments.appendSlice(self.alloc, index_arguments);
         try motive_arguments.append(self.alloc, field_value);
         const result = try self.applyArguments(
@@ -1109,21 +1098,21 @@ pub const Checker = struct {
         self: *Checker,
         analysis: *const InductiveAnalysis,
         minor: usize,
-    ) Error!*const ExpressionNode {
+    ) Error!*const Environment.ExpressionNode {
         const inductive_type = analysis.inductive_type;
         const parameter_count = inductive_type.number_of_parameters;
         const minor_count = analysis.constructors.len;
         const constructor_analysis = analysis.constructors[minor];
         const field_count = constructor_analysis.field_binders.len;
 
-        var binders: std.ArrayList(Binder) = .empty;
+        var binders: std.ArrayList(Environment.Binder) = .empty;
         try binders.appendSlice(self.alloc, analysis.parameter_binders);
         // The motive and minor binder types are not needed to
         // compare the rule by definitional equality, which looks
         // at binder types; use the generated ones so the
         // comparison is against the real rule type.
         const recursor_type = try self.generateRecursorType(analysis);
-        var recursor_binders: std.ArrayList(Binder) = .empty;
+        var recursor_binders: std.ArrayList(Environment.Binder) = .empty;
         var current = recursor_type;
         for (0..parameter_count + 1 + minor_count) |_| {
             try recursor_binders.append(self.alloc, current.forall);
@@ -1144,7 +1133,7 @@ pub const Checker = struct {
         }
         for (constructor_analysis.field_binders, 0..) |field_binder, field| {
             const replacements = try self.alloc.alloc(
-                *const ExpressionNode,
+                *const Environment.ExpressionNode,
                 field + parameter_count,
             );
             for (0..field) |previous| {
@@ -1162,7 +1151,7 @@ pub const Checker = struct {
             try binders.append(self.alloc, binder);
         }
 
-        var arguments: std.ArrayList(*const ExpressionNode) = .empty;
+        var arguments: std.ArrayList(*const Environment.ExpressionNode) = .empty;
         for (0..field_count) |field| {
             try arguments.append(self.alloc, try self.boundVariable(field_count - 1 - field));
         }
@@ -1193,15 +1182,15 @@ pub const Checker = struct {
         field_count: usize,
         field: usize,
         recursive: RecursiveField,
-    ) Error!*const ExpressionNode {
+    ) Error!*const Environment.ExpressionNode {
         const parameter_count = analysis.inductive_type.number_of_parameters;
         const minor_count = analysis.constructors.len;
         const argument_count = recursive.argument_binders.len;
 
-        var argument_binders: std.ArrayList(Binder) = .empty;
+        var argument_binders: std.ArrayList(Environment.Binder) = .empty;
         for (recursive.argument_binders, 0..) |argument_binder, argument| {
             const replacements = try self.alloc.alloc(
-                *const ExpressionNode,
+                *const Environment.ExpressionNode,
                 argument + field + parameter_count,
             );
             for (0..argument) |previous| {
@@ -1225,7 +1214,7 @@ pub const Checker = struct {
         }
 
         const replacements = try self.alloc.alloc(
-            *const ExpressionNode,
+            *const Environment.ExpressionNode,
             argument_count + field + parameter_count,
         );
         for (0..argument_count) |argument| {
@@ -1244,14 +1233,14 @@ pub const Checker = struct {
                 );
         }
         const index_arguments = try self.alloc.alloc(
-            *const ExpressionNode,
+            *const Environment.ExpressionNode,
             recursive.index_arguments.len,
         );
         for (recursive.index_arguments, index_arguments) |argument, *out| {
             out.* = try self.terms.substituteMany(argument, replacements);
         }
 
-        var recursor_arguments: std.ArrayList(*const ExpressionNode) = .empty;
+        var recursor_arguments: std.ArrayList(*const Environment.ExpressionNode) = .empty;
         for (0..parameter_count) |parameter| {
             try recursor_arguments.append(self.alloc, try self.boundVariable(
                 argument_count + field_count + minor_count + 1 +
@@ -1269,7 +1258,7 @@ pub const Checker = struct {
         }
         try recursor_arguments.appendSlice(self.alloc, index_arguments);
         const field_arguments = try self.alloc.alloc(
-            *const ExpressionNode,
+            *const Environment.ExpressionNode,
             argument_count,
         );
         for (0..argument_count) |argument| {
@@ -1290,12 +1279,19 @@ pub const Checker = struct {
         return self.lambdaChain(argument_binders.items, call);
     }
 
-    fn check(self: *Checker, expression: *const ExpressionNode, expected: *const ExpressionNode) Error!void {
+    fn check(
+        self: *Checker,
+        expression: *const Environment.ExpressionNode,
+        expected: *const Environment.ExpressionNode,
+    ) Error!void {
         const actual = try self.infer(expression);
         if (!try self.definitionallyEqual(actual, expected)) return error.Invalid;
     }
 
-    fn infer(self: *Checker, expression: *const ExpressionNode) Error!*const ExpressionNode {
+    fn infer(
+        self: *Checker,
+        expression: *const Environment.ExpressionNode,
+    ) Error!*const Environment.ExpressionNode {
         try self.budget.enter();
         defer self.budget.leave();
         return switch (expression.*) {
@@ -1367,16 +1363,16 @@ pub const Checker = struct {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var checker = try Checker.init(arena.allocator());
-        const p_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "p" } };
-        const h_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "h" } };
-        const prop: ExpressionNode = .{ .sort = &zero_level };
+        const p_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "p" } };
+        const h_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "h" } };
+        const prop: Environment.ExpressionNode = .{ .sort = &Environment.zero_level };
         // axiom p : Prop. (h : p) -> p is a proposition.
-        const p: ExpressionNode = .{ .constant = .{ .name = &p_name } };
+        const p: Environment.ExpressionNode = .{ .constant = .{ .name = &p_name } };
         try checker.declarations.put(&p_name, .{
             .kind = .axiom,
             .type = &prop,
         });
-        const pi: ExpressionNode = .{ .forall = .{
+        const pi: Environment.ExpressionNode = .{ .forall = .{
             .argument_name = &h_name,
             .argument_type = &p,
             .body = &p,
@@ -1388,9 +1384,9 @@ pub const Checker = struct {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var checker = try Checker.init(arena.allocator());
-        const prop: ExpressionNode = .{ .sort = &zero_level };
-        const one: Level = .{ .successor = &zero_level };
-        const type_zero: ExpressionNode = .{ .sort = &one };
+        const prop: Environment.ExpressionNode = .{ .sort = &Environment.zero_level };
+        const one: Environment.Level = .{ .successor = &Environment.zero_level };
+        const type_zero: Environment.ExpressionNode = .{ .sort = &one };
         // Prop : Type 0
         try std.testing.expect(try checker.definitionallyEqual(try checker.infer(&prop), &type_zero));
     }
@@ -1399,13 +1395,13 @@ pub const Checker = struct {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var checker = try Checker.init(arena.allocator());
-        const u_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "u" } };
-        const x_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "x" } };
-        const id_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "id" } };
+        const u_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "u" } };
+        const x_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "x" } };
+        const id_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "id" } };
         // axiom id.{u} : Sort u -> Sort u. id.{1} : Type 0 -> Type 0.
-        const u: Level = .{ .parameter = &u_name };
-        const sort_u: ExpressionNode = .{ .sort = &u };
-        const id_type: ExpressionNode = .{ .forall = .{
+        const u: Environment.Level = .{ .parameter = &u_name };
+        const sort_u: Environment.ExpressionNode = .{ .sort = &u };
+        const id_type: Environment.ExpressionNode = .{ .forall = .{
             .argument_name = &x_name,
             .argument_type = &sort_u,
             .body = &sort_u,
@@ -1415,13 +1411,13 @@ pub const Checker = struct {
             .level_parameters = &.{&u_name},
             .type = &id_type,
         });
-        const one: Level = .{ .successor = &zero_level };
-        const id_at_one: ExpressionNode = .{ .constant = .{
+        const one: Environment.Level = .{ .successor = &Environment.zero_level };
+        const id_at_one: Environment.ExpressionNode = .{ .constant = .{
             .name = &id_name,
             .levels = &.{&one},
         } };
-        const type_zero: ExpressionNode = .{ .sort = &one };
-        const expected: ExpressionNode = .{ .forall = .{
+        const type_zero: Environment.ExpressionNode = .{ .sort = &one };
+        const expected: Environment.ExpressionNode = .{ .forall = .{
             .argument_name = &x_name,
             .argument_type = &type_zero,
             .body = &type_zero,
@@ -1433,13 +1429,13 @@ pub const Checker = struct {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var checker = try Checker.init(arena.allocator());
-        const u_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "u" } };
-        const x_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "x" } };
-        const id_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "id" } };
+        const u_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "u" } };
+        const x_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "x" } };
+        const id_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "id" } };
         // axiom id.{u} : Sort u -> Sort u, used without levels.
-        const u: Level = .{ .parameter = &u_name };
-        const sort_u: ExpressionNode = .{ .sort = &u };
-        const id_type: ExpressionNode = .{ .forall = .{
+        const u: Environment.Level = .{ .parameter = &u_name };
+        const sort_u: Environment.ExpressionNode = .{ .sort = &u };
+        const id_type: Environment.ExpressionNode = .{ .forall = .{
             .argument_name = &x_name,
             .argument_type = &sort_u,
             .body = &sort_u,
@@ -1449,24 +1445,31 @@ pub const Checker = struct {
             .level_parameters = &.{&u_name},
             .type = &id_type,
         });
-        const id_without_levels: ExpressionNode = .{ .constant = .{
+        const id_without_levels: Environment.ExpressionNode = .{ .constant = .{
             .name = &id_name,
             .levels = &.{},
         } };
         try std.testing.expectError(error.Invalid, checker.infer(&id_without_levels));
     }
 
-    fn inferSort(self: *Checker, expression: *const ExpressionNode) Error!*const Level {
+    fn inferSort(
+        self: *Checker,
+        expression: *const Environment.ExpressionNode,
+    ) Error!*const Environment.Level {
         const y_type = try self.weakHeadNormalForm(try self.infer(expression));
         if (y_type.* != .sort) return error.Invalid;
         return y_type.sort;
     }
 
-    fn checkIsSort(self: *Checker, expression: *const ExpressionNode) Error!void {
+    fn checkIsSort(self: *Checker, expression: *const Environment.ExpressionNode) Error!void {
         _ = try self.inferSort(expression);
     }
 
-    fn definitionallyEqual(self: *Checker, x: *const ExpressionNode, y: *const ExpressionNode) Error!bool {
+    fn definitionallyEqual(
+        self: *Checker,
+        x: *const Environment.ExpressionNode,
+        y: *const Environment.ExpressionNode,
+    ) Error!bool {
         if (x == y) return true;
         try self.budget.enter();
         defer self.budget.leave();
@@ -1489,8 +1492,8 @@ pub const Checker = struct {
 
     fn definitionallyEqualByEta(
         self: *Checker,
-        lambda: Binder,
-        other: *const ExpressionNode,
+        lambda: Environment.Binder,
+        other: *const Environment.ExpressionNode,
     ) Error!bool {
         const shifted = try self.terms.shift(other, 1, 0);
         const bound_variable_zero = try self.terms.create(.{ .bound_variable = 0 });
@@ -1506,8 +1509,8 @@ pub const Checker = struct {
     // fields, no indices) are definitionally equal.
     fn definitionallyEqualByUnitEta(
         self: *Checker,
-        x: *const ExpressionNode,
-        y: *const ExpressionNode,
+        x: *const Environment.ExpressionNode,
+        y: *const Environment.ExpressionNode,
     ) Error!bool {
         const x_type = self.infer(x) catch |err| switch (err) {
             error.Invalid => return false,
@@ -1537,7 +1540,11 @@ pub const Checker = struct {
         return true;
     }
 
-    fn definitionallyEqualByProofIrrelevance(self: *Checker, x: *const ExpressionNode, y: *const ExpressionNode) Error!bool {
+    fn definitionallyEqualByProofIrrelevance(
+        self: *Checker,
+        x: *const Environment.ExpressionNode,
+        y: *const Environment.ExpressionNode,
+    ) Error!bool {
         const x_type = self.infer(x) catch |err| switch (err) {
             error.Invalid => return false,
             else => return err,
@@ -1548,7 +1555,7 @@ pub const Checker = struct {
         };
         const sort = try self.weakHeadNormalForm(sort_of_x_type);
         if (sort.* != .sort) return false;
-        if (!try self.levels.definitionallyEqual(sort.sort, &zero_level)) return false;
+        if (!try self.levels.definitionallyEqual(sort.sort, &Environment.zero_level)) return false;
         const y_type = self.infer(y) catch |err| switch (err) {
             error.Invalid => return false,
             else => return err,
@@ -1556,7 +1563,11 @@ pub const Checker = struct {
         return self.definitionallyEqual(x_type, y_type);
     }
 
-    fn definitionallyEqualWeakHeadNormalForms(self: *Checker, x: *const ExpressionNode, y: *const ExpressionNode) Error!bool {
+    fn definitionallyEqualWeakHeadNormalForms(
+        self: *Checker,
+        x: *const Environment.ExpressionNode,
+        y: *const Environment.ExpressionNode,
+    ) Error!bool {
         if (std.meta.activeTag(x.*) != std.meta.activeTag(y.*)) return false;
         return switch (x.*) {
             .bound_variable => |index| index == y.bound_variable,
@@ -1589,8 +1600,8 @@ pub const Checker = struct {
 
     fn definitionallyEqualBinders(
         self: *Checker,
-        x: Binder,
-        y: Binder,
+        x: Environment.Binder,
+        y: Environment.Binder,
     ) Error!bool {
         if (!try self.definitionallyEqual(x.argument_type, y.argument_type)) return false;
         try self.context.append(self.alloc, x.argument_type);
@@ -1602,16 +1613,16 @@ pub const Checker = struct {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var checker = try Checker.init(arena.allocator());
-        const f_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "f" } };
-        const x_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "x" } };
-        const prop: ExpressionNode = .{ .sort = &zero_level };
+        const f_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "f" } };
+        const x_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "x" } };
+        const prop: Environment.ExpressionNode = .{ .sort = &Environment.zero_level };
         // f and (fun x => f x) are definitionally equal (eta).
-        const f: ExpressionNode = .{ .constant = .{ .name = &f_name } };
-        const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
-        const f_applied: ExpressionNode = .{
+        const f: Environment.ExpressionNode = .{ .constant = .{ .name = &f_name } };
+        const bound_zero: Environment.ExpressionNode = .{ .bound_variable = 0 };
+        const f_applied: Environment.ExpressionNode = .{
             .application = .{ .function = &f, .argument = &bound_zero },
         };
-        const eta_expanded: ExpressionNode = .{ .lambda = .{
+        const eta_expanded: Environment.ExpressionNode = .{ .lambda = .{
             .argument_name = &x_name,
             .argument_type = &prop,
             .body = &f_applied,
@@ -1624,12 +1635,12 @@ pub const Checker = struct {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var checker = try Checker.init(arena.allocator());
-        const p_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "p" } };
-        const h1_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "h1" } };
-        const h2_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "h2" } };
-        const prop: ExpressionNode = .{ .sort = &zero_level };
+        const p_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "p" } };
+        const h1_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "h1" } };
+        const h2_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "h2" } };
+        const prop: Environment.ExpressionNode = .{ .sort = &Environment.zero_level };
         // axiom p : Prop; axiom h1 : p; axiom h2 : p
-        const p: ExpressionNode = .{ .constant = .{ .name = &p_name } };
+        const p: Environment.ExpressionNode = .{ .constant = .{ .name = &p_name } };
         try checker.declarations.put(&p_name, .{
             .kind = .axiom,
             .type = &prop,
@@ -1642,8 +1653,8 @@ pub const Checker = struct {
             .kind = .axiom,
             .type = &p,
         });
-        const h1: ExpressionNode = .{ .constant = .{ .name = &h1_name } };
-        const h2: ExpressionNode = .{ .constant = .{ .name = &h2_name } };
+        const h1: Environment.ExpressionNode = .{ .constant = .{ .name = &h1_name } };
+        const h2: Environment.ExpressionNode = .{ .constant = .{ .name = &h2_name } };
         try std.testing.expect(try checker.definitionallyEqual(&h1, &h2));
     }
 
@@ -1651,10 +1662,10 @@ pub const Checker = struct {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var checker = try Checker.init(arena.allocator());
-        const a_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "a" } };
-        const b_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "b" } };
-        const one: Level = .{ .successor = &zero_level };
-        const type_zero: ExpressionNode = .{ .sort = &one };
+        const a_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "a" } };
+        const b_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "b" } };
+        const one: Environment.Level = .{ .successor = &Environment.zero_level };
+        const type_zero: Environment.ExpressionNode = .{ .sort = &one };
         // axiom a : Type 0; axiom b : Type 0
         try checker.declarations.put(&a_name, .{
             .kind = .axiom,
@@ -1664,12 +1675,15 @@ pub const Checker = struct {
             .kind = .axiom,
             .type = &type_zero,
         });
-        const a: ExpressionNode = .{ .constant = .{ .name = &a_name } };
-        const b: ExpressionNode = .{ .constant = .{ .name = &b_name } };
+        const a: Environment.ExpressionNode = .{ .constant = .{ .name = &a_name } };
+        const b: Environment.ExpressionNode = .{ .constant = .{ .name = &b_name } };
         try std.testing.expect(!try checker.definitionallyEqual(&a, &b));
     }
 
-    fn weakHeadNormalForm(self: *Checker, expression: *const ExpressionNode) Error!*const ExpressionNode {
+    fn weakHeadNormalForm(
+        self: *Checker,
+        expression: *const Environment.ExpressionNode,
+    ) Error!*const Environment.ExpressionNode {
         try self.budget.enter();
         defer self.budget.leave();
         return switch (expression.*) {
@@ -1709,18 +1723,18 @@ pub const Checker = struct {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var checker = try Checker.init(arena.allocator());
-        const x_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "x" } };
-        const a_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "a" } };
-        const prop: ExpressionNode = .{ .sort = &zero_level };
-        const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
-        const identity: ExpressionNode = .{ .lambda = .{
+        const x_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "x" } };
+        const a_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "a" } };
+        const prop: Environment.ExpressionNode = .{ .sort = &Environment.zero_level };
+        const bound_zero: Environment.ExpressionNode = .{ .bound_variable = 0 };
+        const identity: Environment.ExpressionNode = .{ .lambda = .{
             .argument_name = &x_name,
             .argument_type = &prop,
             .body = &bound_zero,
         } };
-        const a: ExpressionNode = .{ .constant = .{ .name = &a_name } };
+        const a: Environment.ExpressionNode = .{ .constant = .{ .name = &a_name } };
         // (fun x => x) a reduces to a.
-        const applied: ExpressionNode = .{
+        const applied: Environment.ExpressionNode = .{
             .application = .{ .function = &identity, .argument = &a },
         };
         try std.testing.expectEqual(&a, try checker.weakHeadNormalForm(&applied));
@@ -1730,13 +1744,13 @@ pub const Checker = struct {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var checker = try Checker.init(arena.allocator());
-        const x_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "x" } };
-        const a_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "a" } };
-        const prop: ExpressionNode = .{ .sort = &zero_level };
-        const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
-        const a: ExpressionNode = .{ .constant = .{ .name = &a_name } };
+        const x_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "x" } };
+        const a_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "a" } };
+        const prop: Environment.ExpressionNode = .{ .sort = &Environment.zero_level };
+        const bound_zero: Environment.ExpressionNode = .{ .bound_variable = 0 };
+        const a: Environment.ExpressionNode = .{ .constant = .{ .name = &a_name } };
         // let x : Prop := a; x reduces to a.
-        const let_expression: ExpressionNode = .{ .let = .{
+        const let_expression: Environment.ExpressionNode = .{ .let = .{
             .name = &x_name,
             .type = &prop,
             .value = &a,
@@ -1750,12 +1764,12 @@ pub const Checker = struct {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var checker = try Checker.init(arena.allocator());
-        const x_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "x" } };
-        const a_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "a" } };
-        const prop: ExpressionNode = .{ .sort = &zero_level };
-        const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
-        const a: ExpressionNode = .{ .constant = .{ .name = &a_name } };
-        const let_expression: ExpressionNode = .{ .let = .{
+        const x_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "x" } };
+        const a_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "a" } };
+        const prop: Environment.ExpressionNode = .{ .sort = &Environment.zero_level };
+        const bound_zero: Environment.ExpressionNode = .{ .bound_variable = 0 };
+        const a: Environment.ExpressionNode = .{ .constant = .{ .name = &a_name } };
+        const let_expression: Environment.ExpressionNode = .{ .let = .{
             .name = &x_name,
             .type = &prop,
             .value = &a,
@@ -1769,15 +1783,15 @@ pub const Checker = struct {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var checker = try Checker.init(arena.allocator());
-        const decl_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "answer" } };
-        const prop: ExpressionNode = .{ .sort = &zero_level };
+        const decl_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "answer" } };
+        const prop: Environment.ExpressionNode = .{ .sort = &Environment.zero_level };
         // definition answer : Prop := Prop
         try checker.declarations.put(&decl_name, .{
             .kind = .definition,
             .type = &prop,
             .value = &prop,
         });
-        const constant: ExpressionNode = .{ .constant = .{ .name = &decl_name } };
+        const constant: Environment.ExpressionNode = .{ .constant = .{ .name = &decl_name } };
         try std.testing.expectEqual(&prop, try checker.weakHeadNormalForm(&constant));
     }
 
@@ -1785,15 +1799,15 @@ pub const Checker = struct {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var checker = try Checker.init(arena.allocator());
-        const decl_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "assumed" } };
-        const prop: ExpressionNode = .{ .sort = &zero_level };
+        const decl_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "assumed" } };
+        const prop: Environment.ExpressionNode = .{ .sort = &Environment.zero_level };
         // axiom assumed : Prop := Prop
         try checker.declarations.put(&decl_name, .{
             .kind = .axiom,
             .type = &prop,
             .value = &prop,
         });
-        const constant: ExpressionNode = .{ .constant = .{ .name = &decl_name } };
+        const constant: Environment.ExpressionNode = .{ .constant = .{ .name = &decl_name } };
         try std.testing.expectEqual(&constant, try checker.weakHeadNormalForm(&constant));
     }
 
@@ -1801,15 +1815,15 @@ pub const Checker = struct {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var checker = try Checker.init(arena.allocator());
-        const decl_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "proved" } };
-        const prop: ExpressionNode = .{ .sort = &zero_level };
+        const decl_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "proved" } };
+        const prop: Environment.ExpressionNode = .{ .sort = &Environment.zero_level };
         // theorem proved : Prop := Prop
         try checker.declarations.put(&decl_name, .{
             .kind = .theorem,
             .type = &prop,
             .value = &prop,
         });
-        const constant: ExpressionNode = .{ .constant = .{ .name = &decl_name } };
+        const constant: Environment.ExpressionNode = .{ .constant = .{ .name = &decl_name } };
         try std.testing.expectEqual(&constant, try checker.weakHeadNormalForm(&constant));
     }
 
@@ -1817,15 +1831,15 @@ pub const Checker = struct {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var checker = try Checker.init(arena.allocator());
-        const decl_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "hidden" } };
-        const prop: ExpressionNode = .{ .sort = &zero_level };
+        const decl_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "hidden" } };
+        const prop: Environment.ExpressionNode = .{ .sort = &Environment.zero_level };
         // opaque hidden : Prop := Prop
         try checker.declarations.put(&decl_name, .{
             .kind = .@"opaque",
             .type = &prop,
             .value = &prop,
         });
-        const constant: ExpressionNode = .{ .constant = .{ .name = &decl_name } };
+        const constant: Environment.ExpressionNode = .{ .constant = .{ .name = &decl_name } };
         try std.testing.expectEqual(&constant, try checker.weakHeadNormalForm(&constant));
     }
 
@@ -1837,8 +1851,8 @@ pub const Checker = struct {
     // application is not a recursor redex.
     fn iotaReduction(
         self: *Checker,
-        expression: *const ExpressionNode,
-    ) Error!?*const ExpressionNode {
+        expression: *const Environment.ExpressionNode,
+    ) Error!?*const Environment.ExpressionNode {
         const spine = try self.collectApplication(expression);
         if (spine.head.* != .constant) return null;
         const recursor = self.recursors.get(spine.head.constant.name) orelse
@@ -1853,8 +1867,8 @@ pub const Checker = struct {
 
         const major = try self.weakHeadNormalForm(spine.arguments[major_position]);
         const major_spine = try self.collectApplication(major);
-        var rule: ?RecursorRule = null;
-        var fields: []const *const ExpressionNode = &.{};
+        var rule: ?Environment.RecursorRule = null;
+        var fields: []const *const Environment.ExpressionNode = &.{};
         if (major_spine.head.* == .constant) {
             if (self.constructors.get(major_spine.head.constant.name)) |constructor| {
                 if (constructor.inductive_name == recursor.inductive_name and
@@ -1878,7 +1892,7 @@ pub const Checker = struct {
             recursor.level_parameters,
             spine.head.constant.levels,
         );
-        var arguments: std.ArrayList(*const ExpressionNode) = .empty;
+        var arguments: std.ArrayList(*const Environment.ExpressionNode) = .empty;
         // Parameters, motive and minor premises; the indices and
         // major premise are consumed by the reduction.
         try arguments.appendSlice(
@@ -1898,8 +1912,8 @@ pub const Checker = struct {
     fn kReductionApplies(
         self: *Checker,
         recursor: RecursorInfo,
-        arguments: []const *const ExpressionNode,
-        major: *const ExpressionNode,
+        arguments: []const *const Environment.ExpressionNode,
+        major: *const Environment.ExpressionNode,
     ) Error!bool {
         const major_type = self.infer(major) catch |err| switch (err) {
             error.Invalid => return false,
@@ -1920,7 +1934,7 @@ pub const Checker = struct {
             )) return false;
         }
         const replacements = try self.alloc.alloc(
-            *const ExpressionNode,
+            *const Environment.ExpressionNode,
             parameter_count,
         );
         for (0..parameter_count) |parameter| {
@@ -1945,8 +1959,8 @@ pub const Checker = struct {
     // repeatedly.
     fn checkSupported(
         self: *Checker,
-        expression: *const ExpressionNode,
-        visited: *std.AutoHashMap(*const ExpressionNode, void),
+        expression: *const Environment.ExpressionNode,
+        visited: *std.AutoHashMap(*const Environment.ExpressionNode, void),
     ) error{ Unsupported, OutOfBudget, OutOfMemory }!void {
         try self.budget.enter();
         defer self.budget.leave();
@@ -1975,31 +1989,31 @@ pub const Checker = struct {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var checker = try Checker.init(arena.allocator());
-        const x_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "x" } };
-        const point_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "Point" } };
-        const prop: ExpressionNode = .{ .sort = &zero_level };
+        const x_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "x" } };
+        const point_name: Environment.Name = .{ .string = .{ .prefix = &Environment.anonymous_name, .string = "Point" } };
+        const prop: Environment.ExpressionNode = .{ .sort = &Environment.zero_level };
         // A projection under a binder is declined even though
         // inference might never reach it.
-        const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
-        const projection: ExpressionNode = .{ .projection = .{
+        const bound_zero: Environment.ExpressionNode = .{ .bound_variable = 0 };
+        const projection: Environment.ExpressionNode = .{ .projection = .{
             .type_name = &point_name,
             .index = 0,
             .structure = &bound_zero,
         } };
-        const lambda: ExpressionNode = .{ .lambda = .{
+        const lambda: Environment.ExpressionNode = .{ .lambda = .{
             .argument_name = &x_name,
             .argument_type = &prop,
             .body = &projection,
         } };
-        var visited: std.AutoHashMap(*const ExpressionNode, void) = .init(arena.allocator());
+        var visited: std.AutoHashMap(*const Environment.ExpressionNode, void) = .init(arena.allocator());
         try std.testing.expectError(error.Unsupported, checker.checkSupported(&lambda, &visited));
     }
 
     fn collectExpressionLevelParameters(
         self: *Checker,
-        expression: *const ExpressionNode,
-        visited: *std.AutoHashMap(*const ExpressionNode, void),
-        out: *std.ArrayList(*const Name),
+        expression: *const Environment.ExpressionNode,
+        visited: *std.AutoHashMap(*const Environment.ExpressionNode, void),
+        out: *std.ArrayList(*const Environment.Name),
     ) error{ Unsupported, OutOfBudget, OutOfMemory }!void {
         try self.budget.enter();
         defer self.budget.leave();
@@ -2032,11 +2046,11 @@ pub const Checker = struct {
 
     fn checkLevelParametersDeclared(
         self: *Checker,
-        level_parameters: []const *const Name,
-        expressions: []const *const ExpressionNode,
+        level_parameters: []const *const Environment.Name,
+        expressions: []const *const Environment.ExpressionNode,
     ) Error!void {
-        var visited: std.AutoHashMap(*const ExpressionNode, void) = .init(self.alloc);
-        var used: std.ArrayList(*const Name) = .empty;
+        var visited: std.AutoHashMap(*const Environment.ExpressionNode, void) = .init(self.alloc);
+        var used: std.ArrayList(*const Environment.Name) = .empty;
         for (expressions) |expression| {
             try self.collectExpressionLevelParameters(expression, &visited, &used);
         }
@@ -2049,7 +2063,7 @@ pub const Checker = struct {
 /// Check every declaration. Running out of budget declines the
 /// input, like an unsupported feature.
 pub fn check(
-    alloc: Allocator,
+    alloc: std.mem.Allocator,
     environment: *const Environment,
 ) error{ Invalid, Unsupported, OutOfMemory }!void {
     var checker = try Checker.init(alloc);
