@@ -475,33 +475,37 @@ const MetaSchema = struct {
 // real exports, because std.json dispatches struct fields by linear
 // scan in declaration order.
 const LineSchema = struct {
-    ie: ?u32 = null,
-    app: ?ApplicationSchema = null,
-    lam: ?BinderSchema = null,
+    meta: ?MetaSchema = null,
+    // Names
     in: ?u32 = null,
-    forallE: ?BinderSchema = null,
     str: ?NameStringSchema = null,
     num: ?NameNumberSchema = null,
-    @"const": ?ConstantSchema = null,
-    bvar: ?u32 = null,
-    def: ?DefinitionSchema = null,
-    thm: ?TheoremSchema = null,
-    letE: ?LetSchema = null,
-    inductive: ?InductiveSchema = null,
-    proj: ?ProjectionSchema = null,
+    // Levels
     il: ?u32 = null,
-    sort: ?u32 = null,
-    natVal: ?[]const u8 = null,
     succ: ?u32 = null,
-    param: ?u32 = null,
     max: ?[2]u32 = null,
-    strVal: ?[]const u8 = null,
     imax: ?[2]u32 = null,
-    quot: ?QuotientSchema = null,
-    axiom: ?AxiomSchema = null,
-    @"opaque": ?OpaqueSchema = null,
+    param: ?u32 = null,
+    // Expressions
+    ie: ?u32 = null,
+    bvar: ?u32 = null,
+    sort: ?u32 = null,
+    @"const": ?ConstantSchema = null,
+    app: ?ApplicationSchema = null,
+    lam: ?BinderSchema = null,
+    forallE: ?BinderSchema = null,
+    letE: ?LetSchema = null,
+    proj: ?ProjectionSchema = null,
+    natVal: ?[]const u8 = null,
+    strVal: ?[]const u8 = null,
     mdata: ?MetadataSchema = null,
-    meta: ?MetaSchema = null,
+    // Declarations
+    axiom: ?AxiomSchema = null,
+    def: ?DefinitionSchema = null,
+    @"opaque": ?OpaqueSchema = null,
+    thm: ?TheoremSchema = null,
+    quot: ?QuotientSchema = null,
+    inductive: ?InductiveSchema = null,
 
     fn payloadCount(self: *const LineSchema) usize {
         var count: usize = 0;
