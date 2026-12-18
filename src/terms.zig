@@ -94,7 +94,6 @@ test substitute {
         .argument_name = &y_name,
         .argument_type = &prop,
         .body = &bound_one,
-        .info = .default,
     } };
     const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
     const substituted = try terms.substitute(&lambda, 0, &bound_zero);
@@ -224,7 +223,6 @@ test "substituteMany shifts replacements under binders" {
         .argument_name = &y_name,
         .argument_type = &prop,
         .body = &bound_one,
-        .info = .default,
     } };
     const substituted = try terms.substituteMany(&lambda, &.{&bound_zero});
     try std.testing.expectEqual(1, substituted.lambda.body.bound_variable);
@@ -318,7 +316,6 @@ test shift {
         .argument_name = &x_name,
         .argument_type = &prop,
         .body = &applied,
-        .info = .default,
     } };
     const shifted = try terms.shift(&lambda, 1, 0);
     try std.testing.expectEqual(0, shifted.lambda.body.application.function.bound_variable);

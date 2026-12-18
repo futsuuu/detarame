@@ -76,10 +76,10 @@ const RecursorInfo = struct {
 
 const DeclarationInfo = struct {
     kind: DeclarationKind,
-    level_parameters: []const *const Name,
+    level_parameters: []const *const Name = &.{},
     type: *const ExpressionNode,
-    value: ?*const ExpressionNode,
-    is_unsafe: bool,
+    value: ?*const ExpressionNode = null,
+    is_unsafe: bool = false,
 };
 
 fn namesEqual(left: []const *const Name, right: []const *const Name) bool {
@@ -145,7 +145,6 @@ pub const Checker = struct {
                 .kind = .axiom,
                 .level_parameters = payload.level_parameters,
                 .type = payload.type,
-                .value = null,
                 .is_unsafe = payload.is_unsafe,
             },
             .definition => |payload| blk: {
@@ -165,7 +164,6 @@ pub const Checker = struct {
                     .level_parameters = payload.level_parameters,
                     .type = payload.type,
                     .value = payload.value,
-                    .is_unsafe = false,
                 };
             },
             .@"opaque" => |payload| blk: {
@@ -355,8 +353,6 @@ pub const Checker = struct {
             .kind = .inductive,
             .level_parameters = inductive_type.level_parameters,
             .type = inductive_type.type,
-            .value = null,
-            .is_unsafe = false,
         });
 
         const is_prop = try self.levels.definitionallyEqual(result_level, &zero_level);
@@ -378,8 +374,6 @@ pub const Checker = struct {
                 .kind = .inductive,
                 .level_parameters = constructor.level_parameters,
                 .type = constructor.type,
-                .value = null,
-                .is_unsafe = false,
             });
             try self.constructors.put(constructor.name, .{
                 .inductive_name = inductive_type.name,
@@ -474,8 +468,6 @@ pub const Checker = struct {
             .kind = .inductive,
             .level_parameters = recursor.level_parameters,
             .type = recursor.type,
-            .value = null,
-            .is_unsafe = false,
         });
         try self.recursors.put(recursor.name, .{
             .inductive_name = inductive_type.name,
@@ -789,10 +781,8 @@ pub const Checker = struct {
         binder_type: *const ExpressionNode,
     ) Binder {
         return .{
-            .argument_name = &anonymous_name,
             .argument_type = binder_type,
             .body = binder_type,
-            .info = .default,
         };
     }
 
@@ -1381,19 +1371,15 @@ pub const Checker = struct {
         const h_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "h" } };
         const prop: ExpressionNode = .{ .sort = &zero_level };
         // axiom p : Prop. (h : p) -> p is a proposition.
-        const p: ExpressionNode = .{ .constant = .{ .name = &p_name, .levels = &.{} } };
+        const p: ExpressionNode = .{ .constant = .{ .name = &p_name } };
         try checker.declarations.put(&p_name, .{
             .kind = .axiom,
-            .level_parameters = &.{},
             .type = &prop,
-            .value = null,
-            .is_unsafe = false,
         });
         const pi: ExpressionNode = .{ .forall = .{
             .argument_name = &h_name,
             .argument_type = &p,
             .body = &p,
-            .info = .default,
         } };
         try std.testing.expect(try checker.definitionallyEqual(try checker.infer(&pi), &prop));
     }
@@ -1423,14 +1409,11 @@ pub const Checker = struct {
             .argument_name = &x_name,
             .argument_type = &sort_u,
             .body = &sort_u,
-            .info = .default,
         } };
         try checker.declarations.put(&id_name, .{
             .kind = .axiom,
             .level_parameters = &.{&u_name},
             .type = &id_type,
-            .value = null,
-            .is_unsafe = false,
         });
         const one: Level = .{ .successor = &zero_level };
         const id_at_one: ExpressionNode = .{ .constant = .{
@@ -1442,7 +1425,6 @@ pub const Checker = struct {
             .argument_name = &x_name,
             .argument_type = &type_zero,
             .body = &type_zero,
-            .info = .default,
         } };
         try std.testing.expect(try checker.definitionallyEqual(try checker.infer(&id_at_one), &expected));
     }
@@ -1461,14 +1443,11 @@ pub const Checker = struct {
             .argument_name = &x_name,
             .argument_type = &sort_u,
             .body = &sort_u,
-            .info = .default,
         } };
         try checker.declarations.put(&id_name, .{
             .kind = .axiom,
             .level_parameters = &.{&u_name},
             .type = &id_type,
-            .value = null,
-            .is_unsafe = false,
         });
         const id_without_levels: ExpressionNode = .{ .constant = .{
             .name = &id_name,
@@ -1627,7 +1606,7 @@ pub const Checker = struct {
         const x_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "x" } };
         const prop: ExpressionNode = .{ .sort = &zero_level };
         // f and (fun x => f x) are definitionally equal (eta).
-        const f: ExpressionNode = .{ .constant = .{ .name = &f_name, .levels = &.{} } };
+        const f: ExpressionNode = .{ .constant = .{ .name = &f_name } };
         const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
         const f_applied: ExpressionNode = .{
             .application = .{ .function = &f, .argument = &bound_zero },
@@ -1636,7 +1615,6 @@ pub const Checker = struct {
             .argument_name = &x_name,
             .argument_type = &prop,
             .body = &f_applied,
-            .info = .default,
         } };
         try std.testing.expect(try checker.definitionallyEqual(&f, &eta_expanded));
         try std.testing.expect(try checker.definitionallyEqual(&eta_expanded, &f));
@@ -1651,30 +1629,21 @@ pub const Checker = struct {
         const h2_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "h2" } };
         const prop: ExpressionNode = .{ .sort = &zero_level };
         // axiom p : Prop; axiom h1 : p; axiom h2 : p
-        const p: ExpressionNode = .{ .constant = .{ .name = &p_name, .levels = &.{} } };
+        const p: ExpressionNode = .{ .constant = .{ .name = &p_name } };
         try checker.declarations.put(&p_name, .{
             .kind = .axiom,
-            .level_parameters = &.{},
             .type = &prop,
-            .value = null,
-            .is_unsafe = false,
         });
         try checker.declarations.put(&h1_name, .{
             .kind = .axiom,
-            .level_parameters = &.{},
             .type = &p,
-            .value = null,
-            .is_unsafe = false,
         });
         try checker.declarations.put(&h2_name, .{
             .kind = .axiom,
-            .level_parameters = &.{},
             .type = &p,
-            .value = null,
-            .is_unsafe = false,
         });
-        const h1: ExpressionNode = .{ .constant = .{ .name = &h1_name, .levels = &.{} } };
-        const h2: ExpressionNode = .{ .constant = .{ .name = &h2_name, .levels = &.{} } };
+        const h1: ExpressionNode = .{ .constant = .{ .name = &h1_name } };
+        const h2: ExpressionNode = .{ .constant = .{ .name = &h2_name } };
         try std.testing.expect(try checker.definitionallyEqual(&h1, &h2));
     }
 
@@ -1689,20 +1658,14 @@ pub const Checker = struct {
         // axiom a : Type 0; axiom b : Type 0
         try checker.declarations.put(&a_name, .{
             .kind = .axiom,
-            .level_parameters = &.{},
             .type = &type_zero,
-            .value = null,
-            .is_unsafe = false,
         });
         try checker.declarations.put(&b_name, .{
             .kind = .axiom,
-            .level_parameters = &.{},
             .type = &type_zero,
-            .value = null,
-            .is_unsafe = false,
         });
-        const a: ExpressionNode = .{ .constant = .{ .name = &a_name, .levels = &.{} } };
-        const b: ExpressionNode = .{ .constant = .{ .name = &b_name, .levels = &.{} } };
+        const a: ExpressionNode = .{ .constant = .{ .name = &a_name } };
+        const b: ExpressionNode = .{ .constant = .{ .name = &b_name } };
         try std.testing.expect(!try checker.definitionallyEqual(&a, &b));
     }
 
@@ -1754,9 +1717,8 @@ pub const Checker = struct {
             .argument_name = &x_name,
             .argument_type = &prop,
             .body = &bound_zero,
-            .info = .default,
         } };
-        const a: ExpressionNode = .{ .constant = .{ .name = &a_name, .levels = &.{} } };
+        const a: ExpressionNode = .{ .constant = .{ .name = &a_name } };
         // (fun x => x) a reduces to a.
         const applied: ExpressionNode = .{
             .application = .{ .function = &identity, .argument = &a },
@@ -1772,7 +1734,7 @@ pub const Checker = struct {
         const a_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "a" } };
         const prop: ExpressionNode = .{ .sort = &zero_level };
         const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
-        const a: ExpressionNode = .{ .constant = .{ .name = &a_name, .levels = &.{} } };
+        const a: ExpressionNode = .{ .constant = .{ .name = &a_name } };
         // let x : Prop := a; x reduces to a.
         const let_expression: ExpressionNode = .{ .let = .{
             .name = &x_name,
@@ -1792,7 +1754,7 @@ pub const Checker = struct {
         const a_name: Name = .{ .string = .{ .prefix = &anonymous_name, .string = "a" } };
         const prop: ExpressionNode = .{ .sort = &zero_level };
         const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
-        const a: ExpressionNode = .{ .constant = .{ .name = &a_name, .levels = &.{} } };
+        const a: ExpressionNode = .{ .constant = .{ .name = &a_name } };
         const let_expression: ExpressionNode = .{ .let = .{
             .name = &x_name,
             .type = &prop,
@@ -1812,12 +1774,10 @@ pub const Checker = struct {
         // definition answer : Prop := Prop
         try checker.declarations.put(&decl_name, .{
             .kind = .definition,
-            .level_parameters = &.{},
             .type = &prop,
             .value = &prop,
-            .is_unsafe = false,
         });
-        const constant: ExpressionNode = .{ .constant = .{ .name = &decl_name, .levels = &.{} } };
+        const constant: ExpressionNode = .{ .constant = .{ .name = &decl_name } };
         try std.testing.expectEqual(&prop, try checker.weakHeadNormalForm(&constant));
     }
 
@@ -1830,12 +1790,10 @@ pub const Checker = struct {
         // axiom assumed : Prop := Prop
         try checker.declarations.put(&decl_name, .{
             .kind = .axiom,
-            .level_parameters = &.{},
             .type = &prop,
             .value = &prop,
-            .is_unsafe = false,
         });
-        const constant: ExpressionNode = .{ .constant = .{ .name = &decl_name, .levels = &.{} } };
+        const constant: ExpressionNode = .{ .constant = .{ .name = &decl_name } };
         try std.testing.expectEqual(&constant, try checker.weakHeadNormalForm(&constant));
     }
 
@@ -1848,12 +1806,10 @@ pub const Checker = struct {
         // theorem proved : Prop := Prop
         try checker.declarations.put(&decl_name, .{
             .kind = .theorem,
-            .level_parameters = &.{},
             .type = &prop,
             .value = &prop,
-            .is_unsafe = false,
         });
-        const constant: ExpressionNode = .{ .constant = .{ .name = &decl_name, .levels = &.{} } };
+        const constant: ExpressionNode = .{ .constant = .{ .name = &decl_name } };
         try std.testing.expectEqual(&constant, try checker.weakHeadNormalForm(&constant));
     }
 
@@ -1866,12 +1822,10 @@ pub const Checker = struct {
         // opaque hidden : Prop := Prop
         try checker.declarations.put(&decl_name, .{
             .kind = .@"opaque",
-            .level_parameters = &.{},
             .type = &prop,
             .value = &prop,
-            .is_unsafe = false,
         });
-        const constant: ExpressionNode = .{ .constant = .{ .name = &decl_name, .levels = &.{} } };
+        const constant: ExpressionNode = .{ .constant = .{ .name = &decl_name } };
         try std.testing.expectEqual(&constant, try checker.weakHeadNormalForm(&constant));
     }
 
@@ -2036,7 +1990,6 @@ pub const Checker = struct {
             .argument_name = &x_name,
             .argument_type = &prop,
             .body = &projection,
-            .info = .default,
         } };
         var visited: std.AutoHashMap(*const ExpressionNode, void) = .init(arena.allocator());
         try std.testing.expectError(error.Unsupported, checker.checkSupported(&lambda, &visited));

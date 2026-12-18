@@ -89,10 +89,10 @@ pub const BinderInfo = enum { default, implicit, strict_implicit, instance_impli
 /// The binder shared by `lambda` and `forall`. `body` is in the
 /// scope of the bound variable; `argument_name` carries no identity.
 pub const Binder = struct {
-    argument_name: *const Name,
+    argument_name: *const Name = &anonymous_name,
     argument_type: *const ExpressionNode,
     body: *const ExpressionNode,
-    info: BinderInfo,
+    info: BinderInfo = .default,
 };
 
 /// Nodes are shared, so expressions form a DAG rather than a tree.
@@ -103,7 +103,7 @@ pub const ExpressionNode = union(enum) {
     sort: *const Level,
     constant: struct {
         name: *const Name,
-        levels: []const *const Level,
+        levels: []const *const Level = &.{},
     },
     application: struct { function: *const ExpressionNode, argument: *const ExpressionNode },
     lambda: Binder,
@@ -113,7 +113,7 @@ pub const ExpressionNode = union(enum) {
         type: *const ExpressionNode,
         value: *const ExpressionNode,
         body: *const ExpressionNode,
-        non_dependent: bool,
+        non_dependent: bool = false,
     },
     projection: struct {
         type_name: *const Name,
@@ -143,7 +143,7 @@ pub const QuotientKind = enum { type, constructor, lift, induction };
 /// and `constructors` names this type's constructors.
 pub const InductiveType = struct {
     name: *const Name,
-    level_parameters: []const *const Name,
+    level_parameters: []const *const Name = &.{},
     type: *const ExpressionNode,
     number_of_parameters: u32,
     number_of_indices: u32,
@@ -151,7 +151,7 @@ pub const InductiveType = struct {
     constructors: []const *const Name,
     number_of_nested: u32,
     is_recursive: bool,
-    is_unsafe: bool,
+    is_unsafe: bool = false,
     is_reflexive: bool,
 };
 
@@ -160,13 +160,13 @@ pub const InductiveType = struct {
 /// application of the inductive type.
 pub const Constructor = struct {
     name: *const Name,
-    level_parameters: []const *const Name,
+    level_parameters: []const *const Name = &.{},
     type: *const ExpressionNode,
     inductive_name: *const Name,
     index: u32,
     number_of_parameters: u32,
     number_of_fields: u32,
-    is_unsafe: bool,
+    is_unsafe: bool = false,
 };
 
 /// One computation rule of a recursor: applying the recursor to
@@ -183,7 +183,7 @@ pub const RecursorRule = struct {
 /// premise per constructor, the indices and the major premise.
 pub const Recursor = struct {
     name: *const Name,
-    level_parameters: []const *const Name,
+    level_parameters: []const *const Name = &.{},
     type: *const ExpressionNode,
     all: []const *const Name,
     number_of_parameters: u32,
@@ -194,8 +194,8 @@ pub const Recursor = struct {
     /// K-like recursor: it also reduces when the major premise is
     /// not a constructor application but its indices are
     /// definitionally equal to the constructor's.
-    is_k: bool,
-    is_unsafe: bool,
+    is_k: bool = false,
+    is_unsafe: bool = false,
 };
 
 /// An inductive declaration: the types, their constructors and
@@ -212,40 +212,40 @@ pub const InductiveDeclaration = struct {
 pub const Declaration = union(enum) {
     axiom: struct {
         name: *const Name,
-        level_parameters: []const *const Name,
+        level_parameters: []const *const Name = &.{},
         type: *const ExpressionNode,
-        is_unsafe: bool,
+        is_unsafe: bool = false,
     },
     definition: struct {
         name: *const Name,
-        level_parameters: []const *const Name,
+        level_parameters: []const *const Name = &.{},
         type: *const ExpressionNode,
         value: *const ExpressionNode,
         reducibility_hints: ReducibilityHints,
         /// Unsafe and partial definitions both count here: safe
         /// declarations may not reference them.
-        is_unsafe: bool,
+        is_unsafe: bool = false,
         /// Mutual groups larger than 1 are not yet supported.
-        mutual_group_size: u32,
+        mutual_group_size: u32 = 1,
     },
     theorem: struct {
         name: *const Name,
-        level_parameters: []const *const Name,
+        level_parameters: []const *const Name = &.{},
         type: *const ExpressionNode,
         value: *const ExpressionNode,
-        mutual_group_size: u32,
+        mutual_group_size: u32 = 1,
     },
     @"opaque": struct {
         name: *const Name,
-        level_parameters: []const *const Name,
+        level_parameters: []const *const Name = &.{},
         type: *const ExpressionNode,
         value: *const ExpressionNode,
-        is_unsafe: bool,
-        mutual_group_size: u32,
+        is_unsafe: bool = false,
+        mutual_group_size: u32 = 1,
     },
     quotient: struct {
         name: *const Name,
-        level_parameters: []const *const Name,
+        level_parameters: []const *const Name = &.{},
         type: *const ExpressionNode,
         kind: QuotientKind,
     },
