@@ -15,7 +15,6 @@ const Constructor = Environment.Constructor;
 const Recursor = Environment.Recursor;
 const RecursorRule = Environment.RecursorRule;
 const Declaration = Environment.Declaration;
-const DeclarationKind = Environment.DeclarationKind;
 const zero_level = Environment.zero_level;
 
 /// Errors while parsing an export. This is the parse contract:
@@ -117,9 +116,9 @@ test parse {
         \\{"def":{"all":[1],"hints":"opaque","levelParams":[],"name":1,"safety":"safe","type":0,"value":1}}
         \\
     );
-    try std.testing.expectEqual(@as(usize, 1), environment.declarations.len);
-    try std.testing.expectEqual(@as(usize, 2), environment.expressions.len);
-    try std.testing.expectEqual(DeclarationKind.definition, std.meta.activeTag(environment.declarations[0]));
+    try std.testing.expectEqual(1, environment.declarations.len);
+    try std.testing.expectEqual(2, environment.expressions.len);
+    try std.testing.expectEqual(.definition, std.meta.activeTag(environment.declarations[0]));
 }
 
 test "parse rejects a duplicate index" {
@@ -234,10 +233,7 @@ test "binder info converts from export spelling" {
         \\{"ie":2,"lam":{"binderInfo":"instImplicit","body":1,"name":1,"type":0}}
         \\
     );
-    try std.testing.expectEqual(
-        BinderInfo.instance_implicit,
-        environment.expressions[2].lambda.binder_info,
-    );
+    try std.testing.expectEqual(.instance_implicit, environment.expressions[2].lambda.binder_info);
 }
 
 test "parse rejects a repeated level parameter" {
@@ -285,8 +281,8 @@ test "parse a theorem and a definition in declaration order" {
         \\{"def":{"all":[2],"hints":{"regular":1},"levelParams":[],"name":2,"safety":"safe","type":0,"value":0}}
         \\
     );
-    try std.testing.expectEqual(@as(usize, 1), environment.declarationCount(.theorem));
-    try std.testing.expectEqual(@as(usize, 1), environment.declarationCount(.definition));
+    try std.testing.expectEqual(1, environment.declarationCount(.theorem));
+    try std.testing.expectEqual(1, environment.declarationCount(.definition));
     try std.testing.expectEqualStrings("trivial", environment.declarations[0].name().string.string);
     try std.testing.expectEqual(
         ReducibilityHints{ .regular = 1 },
@@ -308,11 +304,11 @@ test "parse an inductive declaration with its recursor" {
         \\
     );
     const inductive = environment.declarations[0].inductive;
-    try std.testing.expectEqual(@as(usize, 1), inductive.types.len);
+    try std.testing.expectEqual(1, inductive.types.len);
     try std.testing.expectEqualStrings("Empty", inductive.types[0].name.string.string);
-    try std.testing.expectEqual(@as(usize, 0), inductive.constructors.len);
-    try std.testing.expectEqual(@as(usize, 1), inductive.recursors.len);
-    try std.testing.expectEqual(@as(u32, 1), inductive.recursors[0].number_of_motives);
+    try std.testing.expectEqual(0, inductive.constructors.len);
+    try std.testing.expectEqual(1, inductive.recursors.len);
+    try std.testing.expectEqual(1, inductive.recursors[0].number_of_motives);
     try std.testing.expectEqual(inductive.types[0].name, environment.declarations[0].name());
 }
 
@@ -976,10 +972,7 @@ test "parseReducibilityHints reads opaque" {
         "\"opaque\"",
         .{},
     );
-    try std.testing.expectEqual(
-        ReducibilityHints.@"opaque",
-        try parseReducibilityHints(value),
-    );
+    try std.testing.expectEqual(.@"opaque", try parseReducibilityHints(value));
 }
 
 test "parseReducibilityHints reads abbrev as abbreviation" {
@@ -992,10 +985,7 @@ test "parseReducibilityHints reads abbrev as abbreviation" {
         "\"abbrev\"",
         .{},
     );
-    try std.testing.expectEqual(
-        ReducibilityHints.abbreviation,
-        try parseReducibilityHints(value),
-    );
+    try std.testing.expectEqual(.abbreviation, try parseReducibilityHints(value));
 }
 
 test "parseReducibilityHints declines an unknown hint" {

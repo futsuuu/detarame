@@ -98,7 +98,7 @@ test substitute {
     } };
     const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
     const substituted = try terms.substitute(&lambda, 0, &bound_zero);
-    try std.testing.expectEqual(@as(u64, 1), substituted.lambda.body.bound_variable);
+    try std.testing.expectEqual(1, substituted.lambda.body.bound_variable);
 }
 
 test "substitute moves variables above the index down by one" {
@@ -113,7 +113,7 @@ test "substitute moves variables above the index down by one" {
     const bound_two: ExpressionNode = .{ .bound_variable = 2 };
     const bound_zero: ExpressionNode = .{ .bound_variable = 0 };
     const substituted = try terms.substitute(&bound_two, 0, &bound_zero);
-    try std.testing.expectEqual(@as(u64, 1), substituted.bound_variable);
+    try std.testing.expectEqual(1, substituted.bound_variable);
 }
 
 /// Replace bound variables `0 .. replacements.len` at once:
@@ -200,8 +200,8 @@ test substituteMany {
         .application = .{ .function = &bound_one, .argument = &bound_zero },
     };
     const moved = try terms.substituteMany(&applied, &.{ &bound_zero, &bound_two });
-    try std.testing.expectEqual(@as(u64, 2), moved.application.function.bound_variable);
-    try std.testing.expectEqual(@as(u64, 0), moved.application.argument.bound_variable);
+    try std.testing.expectEqual(2, moved.application.function.bound_variable);
+    try std.testing.expectEqual(0, moved.application.argument.bound_variable);
 }
 
 test "substituteMany shifts replacements under binders" {
@@ -227,7 +227,7 @@ test "substituteMany shifts replacements under binders" {
         .binder_info = .default,
     } };
     const substituted = try terms.substituteMany(&lambda, &.{&bound_zero});
-    try std.testing.expectEqual(@as(u64, 1), substituted.lambda.body.bound_variable);
+    try std.testing.expectEqual(1, substituted.lambda.body.bound_variable);
 }
 
 test "substituteMany declines a variable it does not cover" {
@@ -321,8 +321,8 @@ test shift {
         .binder_info = .default,
     } };
     const shifted = try terms.shift(&lambda, 1, 0);
-    try std.testing.expectEqual(@as(u64, 0), shifted.lambda.body.application.function.bound_variable);
-    try std.testing.expectEqual(@as(u64, 2), shifted.lambda.body.application.argument.bound_variable);
+    try std.testing.expectEqual(0, shifted.lambda.body.application.function.bound_variable);
+    try std.testing.expectEqual(2, shifted.lambda.body.application.argument.bound_variable);
 }
 
 fn shiftBinder(
